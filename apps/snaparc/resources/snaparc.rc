@@ -1,5 +1,5 @@
 // Application icon (resource ID 1 -> ",0" in Windows Explorer Shell registration)
-1 ICON "../../assets/icon/snaparc.ico"
+1 ICON "snaparc.ico"
 
 1 VERSIONINFO
 FILEVERSION     0,1,0,0

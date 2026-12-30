@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC C runtime so snaparc.exe never requires VCRUNTIME140.dll
+# to be pre-installed on clean Windows 10 machines.
+rustflags = ["-C", "target-feature=+crt-static"]
