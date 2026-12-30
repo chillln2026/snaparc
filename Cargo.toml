@@ -28,9 +28,9 @@ snaparc-zip = { path = "crates/snaparc-zip" }
 snaparc-7z = { path = "crates/snaparc-7z" }
 snaparc-tar = { path = "crates/snaparc-tar" }
 snaparc-rar = { path = "crates/snaparc-rar" }
-snaparc-engine = { path = "crates/snaparc-engine" }
+snaparc-engine = { path = "crates/snaparc-engine", default-features = false }
 snaparc-win = { path = "crates/snaparc-win" }
-snaparc-ui = { path = "crates/snaparc-ui" }
+snaparc-ui = { path = "crates/snaparc-ui", default-features = false }
 
 # Memory allocator
 mimalloc = "3.7"
