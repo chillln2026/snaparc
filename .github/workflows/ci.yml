@@ -101,7 +101,11 @@ jobs:
               Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
             if ($dumpbin) {
               Write-Host "=== PE DLL Dependencies ==="
-              & $dumpbin.FullName /dependents $exe
+              $deps = & $dumpbin.FullName /dependents $exe | Out-String
+              Write-Host $deps
+              if ($deps -match "VCRUNTIME140\.dll|7z\.dll|WebView2Loader\.dll") {
+                throw "Unexpected external DLL dependency detected!"
+              }
             }
           }
 

@@ -73,7 +73,9 @@ cargo build --release -p snaparc --target x86_64-pc-windows-msvc
 # 编译纯 MIT / Apache-2.0 版本（完全剔除 RAR 模块）
 cargo build --release -p snaparc --no-default-features --target x86_64-pc-windows-msvc
 
-# 使用 Inno Setup 打包 Windows 10 安装程序
+# 使用 NSIS 或 Inno Setup 打包 Windows 10 安装程序
+makensis -DAPP_VERSION=0.1.0 installer\snaparc.nsi
+# 或 Inno Setup:
 iscc /DAppVersion="0.1.0" installer\snaparc.iss
 ```
 

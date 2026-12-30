@@ -93,22 +93,30 @@ jobs:
           $tag = "${{ steps.ver.outputs.tag }}"
           Copy-Item "target\x86_64-pc-windows-msvc\release\snaparc.exe" "dist\SnapArc-$tag-win64-portable.exe"
 
-      - name: Build Inno Setup Windows 10 Installer
+      - name: Build Windows 10 Installer (NSIS / Inno Setup)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $iscc) {
-            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-            if (Test-Path $cand) { $iscc = $cand }
-          }
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
           $bare = "${{ steps.ver.outputs.bare }}"
           $tag = "${{ steps.ver.outputs.tag }}"
-          & $iscc /DAppVersion="$bare" /DOutputBaseName="SnapArc-$tag-win64-setup" installer\snaparc.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC installer build failed" }
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if ($makensis) {
+            & $makensis "/DAPP_VERSION=$bare" "/DSOURCE_EXE=..\dist\SnapArc-$tag-win64-portable.exe" "/DOUT_FILE=..\dist\SnapArc-$tag-win64-setup.exe" installer\snaparc.nsi
+            if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
+          } else {
+            $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+            if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+            if (-not $iscc) {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+            & $iscc /DAppVersion="$bare" /DOutputBaseName="SnapArc-$tag-win64-setup" installer\snaparc.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC installer build failed" }
+          }
 
       - name: Build pure MIT/Apache-2.0 FOSS binary (without RAR)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_foss_variant }}
