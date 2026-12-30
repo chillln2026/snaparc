@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/snaparc-core",
     "crates/snaparc-zip",
+    "crates/snaparc-7z",
 ]
 
 [workspace.package]

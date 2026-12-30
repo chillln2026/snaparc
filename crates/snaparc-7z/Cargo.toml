@@ -1,0 +1,14 @@
+[package]
+name = "snaparc-7z"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust 7z archive backend with multi-threaded LZMA2 and AES-256 encryption"
+
+[dependencies]
+sevenz-rust2.workspace = true
+snaparc-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
