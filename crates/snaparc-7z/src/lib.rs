@@ -379,34 +379,42 @@ impl ArchiveBackend for SevenZBackend {
 
         let mut methods: Vec<EncoderConfiguration> = match request.level {
             CompressionLevel::Store => vec![EncoderConfiguration::new(EncoderMethod::COPY)],
-            CompressionLevel::Fast => vec![EncoderConfiguration::new(EncoderMethod::LZMA2)
-                .with_options(EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                    1,
-                    threads,
-                    16 * 1024 * 1024,
-                )))],
-            CompressionLevel::Normal => vec![EncoderConfiguration::new(EncoderMethod::LZMA2)
-                .with_options(EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                    5,
-                    threads,
-                    32 * 1024 * 1024,
-                )))],
-            CompressionLevel::Maximum => vec![EncoderConfiguration::new(EncoderMethod::LZMA2)
-                .with_options(EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                    9,
-                    threads,
-                    64 * 1024 * 1024,
-                )))],
+            CompressionLevel::Fast => vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
+                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
+                        1,
+                        threads,
+                        16 * 1024 * 1024,
+                    )),
+                ),
+            ],
+            CompressionLevel::Normal => vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
+                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
+                        5,
+                        threads,
+                        32 * 1024 * 1024,
+                    )),
+                ),
+            ],
+            CompressionLevel::Maximum => vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
+                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
+                        9,
+                        threads,
+                        64 * 1024 * 1024,
+                    )),
+                ),
+            ],
         };
 
         if let Some(ref pw) = request.password
             && !pw.is_empty()
         {
             methods.push(
-                EncoderConfiguration::new(EncoderMethod::AES256_SHA256)
-                    .with_options(EncoderOptions::Aes(AesEncoderOptions::new(Password::from(
-                        pw.as_str(),
-                    )))),
+                EncoderConfiguration::new(EncoderMethod::AES256_SHA256).with_options(
+                    EncoderOptions::Aes(AesEncoderOptions::new(Password::from(pw.as_str()))),
+                ),
             );
             writer.set_encrypt_header(true);
         }
@@ -422,7 +430,8 @@ impl ArchiveBackend for SevenZBackend {
             }
 
             if item.is_dir {
-                let mut entry = ArchiveEntry::new_directory(item.archive_path.trim_end_matches('/'));
+                let mut entry =
+                    ArchiveEntry::new_directory(item.archive_path.trim_end_matches('/'));
                 if let Some(mtime) = item.modified
                     && let Ok(nt) = NtTime::try_from(mtime)
                 {

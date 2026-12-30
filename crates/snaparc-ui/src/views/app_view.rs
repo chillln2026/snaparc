@@ -193,10 +193,8 @@ impl SnapArcView {
                     self.archive = Some(*opened);
                     self.rebuild_sidebar();
                     self.rebuild_visible_nodes();
-                    self.toast = Some((
-                        format!("已加载 {count} 个文件（虚拟树内存 {mem}）"),
-                        false,
-                    ));
+                    self.toast =
+                        Some((format!("已加载 {count} 个文件（虚拟树内存 {mem}）"), false));
                 }
                 BgMessage::NeedPassword {
                     archive_path,
@@ -905,12 +903,12 @@ impl SnapArcView {
                                     this.context_menu_registered =
                                         shell_menu::is_context_menu_registered();
                                     this.file_assoc_registered = shell_menu::is_associated();
-                                    this.active_modal = if this.active_modal == ActiveModal::Settings
-                                    {
-                                        ActiveModal::None
-                                    } else {
-                                        ActiveModal::Settings
-                                    };
+                                    this.active_modal =
+                                        if this.active_modal == ActiveModal::Settings {
+                                            ActiveModal::None
+                                        } else {
+                                            ActiveModal::Settings
+                                        };
                                     cx.notify();
                                 })),
                         ),
@@ -943,7 +941,8 @@ impl SnapArcView {
                             .icon(IconName::FolderOpen)
                             .label("打开")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = fs_shell::pick_archive_file_dialog("打开压缩包") {
+                                if let Some(p) = fs_shell::pick_archive_file_dialog("打开压缩包")
+                                {
                                     this.open_archive_path(p, None, cx);
                                 }
                             })),
@@ -996,39 +995,32 @@ impl SnapArcView {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .when(has_archive, |el| {
-                        el.child(
-                            Button::new("btn-toggle-sidebar")
-                                .ghost()
-                                .small()
-                                .icon(if self.config.appearance.show_sidebar_tree {
-                                    IconName::PanelLeftClose
-                                } else {
-                                    IconName::PanelLeft
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.appearance.show_sidebar_tree =
-                                        !this.config.appearance.show_sidebar_tree;
-                                    this.persist_config();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(230.))
-                                .child(
-                                    Input::new(&self.search_input)
-                                        .small()
-                                        .cleanable(true)
-                                        .prefix(Icon::new(IconName::Search).xsmall()),
-                                ),
-                        )
-                    }),
-            )
+            .child(h_flex().items_center().gap_2().when(has_archive, |el| {
+                el.child(
+                    Button::new("btn-toggle-sidebar")
+                        .ghost()
+                        .small()
+                        .icon(if self.config.appearance.show_sidebar_tree {
+                            IconName::PanelLeftClose
+                        } else {
+                            IconName::PanelLeft
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.appearance.show_sidebar_tree =
+                                !this.config.appearance.show_sidebar_tree;
+                            this.persist_config();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div().w(px(230.)).child(
+                        Input::new(&self.search_input)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).xsmall()),
+                    ),
+                )
+            }))
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1121,11 +1113,16 @@ impl SnapArcView {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .justify_center()
-                            .children(["ZIP 多核", "7z LZMA2", "TAR / GZ / ZST", "RAR5 只读", "GBK 乱码修复"].into_iter().map(|tag| {
+                        h_flex().gap_2().flex_wrap().justify_center().children(
+                            [
+                                "ZIP 多核",
+                                "7z LZMA2",
+                                "TAR / GZ / ZST",
+                                "RAR5 只读",
+                                "GBK 乱码修复",
+                            ]
+                            .into_iter()
+                            .map(|tag| {
                                 div()
                                     .px_2()
                                     .py(px(3.))
@@ -1136,7 +1133,8 @@ impl SnapArcView {
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .child(tag)
-                            })),
+                            }),
+                        ),
                     ),
             )
     }
@@ -1682,7 +1680,13 @@ impl Render for SnapArcView {
             } else {
                 theme.background
             };
-            (bg, theme.foreground, theme.border, theme.primary, theme.danger)
+            (
+                bg,
+                theme.foreground,
+                theme.border,
+                theme.primary,
+                theme.danger,
+            )
         };
 
         v_flex()

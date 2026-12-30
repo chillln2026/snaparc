@@ -232,8 +232,7 @@ mod imp {
                 return Vec::new();
             };
             let _ = dialog.SetOptions(
-                opts | FOS_FORCEFILESYSTEM
-                    | windows::Win32::UI::Shell::FOS_ALLOWMULTISELECT,
+                opts | FOS_FORCEFILESYSTEM | windows::Win32::UI::Shell::FOS_ALLOWMULTISELECT,
             );
             let title_w = to_wide(OsStr::new(title));
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));

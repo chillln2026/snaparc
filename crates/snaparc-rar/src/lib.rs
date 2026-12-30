@@ -49,9 +49,9 @@ fn map_rar_error(err: RarError) -> SnapError {
         | RarError::Blake2Mismatch { .. }
         | RarError::TruncatedHeader { .. }
         | RarError::TruncatedData { .. } => SnapError::InvalidArchive(err.to_string()),
-        RarError::MissingVolume { volume, member } => SnapError::InvalidArchive(format!(
-            "missing volume #{volume} while reading '{member}'"
-        )),
+        RarError::MissingVolume { volume, member } => {
+            SnapError::InvalidArchive(format!("missing volume #{volume} while reading '{member}'"))
+        }
         other => SnapError::Backend(other.to_string()),
     }
 }
@@ -205,7 +205,10 @@ impl ArchiveBackend for RarBackend {
         }
 
         Ok(OpenedArchive {
-            path: volumes.first().cloned().unwrap_or_else(|| path.to_path_buf()),
+            path: volumes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf()),
             format: ArchiveFormat::Rar,
             file_size: total_file_size,
             detected_encoding: "UTF-8".to_string(),

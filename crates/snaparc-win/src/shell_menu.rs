@@ -111,8 +111,9 @@ mod imp {
 
         for ext in ArchiveFormat::shell_extensions() {
             // Level-1 pinned top item: 一键解压
-            let quick_key =
-                format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\SnapArcQuickExtract");
+            let quick_key = format!(
+                "Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\SnapArcQuickExtract"
+            );
             set_sz(&quick_key, Some("MUIVerb"), "一键解压 (SnapArc)")?;
             set_sz(&quick_key, Some("Icon"), &icon)?;
             set_sz(&quick_key, Some("Position"), "Top")?;
@@ -284,7 +285,9 @@ mod imp {
     }
 
     pub fn is_associated() -> bool {
-        key_exists(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"))
+        key_exists(&format!(
+            "Software\\Classes\\{PROG_ID}\\shell\\open\\command"
+        ))
     }
 }
 

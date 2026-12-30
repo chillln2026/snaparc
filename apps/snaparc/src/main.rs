@@ -40,13 +40,12 @@ fn main() {
             password,
         } => fast_path::run_headless_extract(archive, destination, password),
         Command::RegisterShell => match std::env::current_exe() {
-            Ok(exe) => match shell_menu::install_all_shell_integrations(
-                &exe,
-                config.double_click_action,
-            ) {
-                Ok(()) => 0,
-                Err(_) => 1,
-            },
+            Ok(exe) => {
+                match shell_menu::install_all_shell_integrations(&exe, config.double_click_action) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                }
+            }
             Err(_) => 1,
         },
         Command::UnregisterShell => match shell_menu::uninstall_all_shell_integrations() {

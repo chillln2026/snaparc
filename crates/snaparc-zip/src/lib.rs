@@ -7,8 +7,8 @@ use snaparc_core::{
     ArchiveBackend, ArchiveFormat, BatchNameDecoder, CancelToken, CompressRequest,
     CompressionLevel, ConflictState, EncodingOverride, ExtractRequest, OpenOptions, OpenedArchive,
     ProgressEvent, SnapError, SnapResult, TaskCallbacks, TaskPhase, VirtualTreeBuilder,
-    collect_compress_inputs, precreate_directories, safe_join, sanitize_archive_path,
-    to_long_path, transform_segments, write_stream_optimized,
+    collect_compress_inputs, precreate_directories, safe_join, sanitize_archive_path, to_long_path,
+    transform_segments, write_stream_optimized,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -241,7 +241,9 @@ impl ArchiveBackend for ZipBackend {
                                 Ok(_) => break,
                                 Err(e)
                                     if e.kind() == io::ErrorKind::InvalidData
-                                        || e.to_string().to_ascii_lowercase().contains("password") =>
+                                        || e.to_string()
+                                            .to_ascii_lowercase()
+                                            .contains("password") =>
                                 {
                                     retry = true;
                                 }
@@ -317,75 +319,72 @@ impl ArchiveBackend for ZipBackend {
         let policy = request.conflict_policy;
 
         pool.install(|| -> SnapResult<()> {
-            buckets
-                .into_par_iter()
-                .try_for_each_init(
-                    || archive.clone(),
-                    |worker_archive, bucket| -> SnapResult<()> {
-                        for job in bucket {
-                            if cancel.is_cancelled() {
-                                return Err(SnapError::Cancelled);
-                            }
-
-                            let Some((_final_path, mut out_file)) = conflict_state
-                                .open_target_file(&job.dest_path, policy, callbacks)?
-                            else {
-                                files_done.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-
-                            let mut entry_reader = if job.encrypted {
-                                let pw = pw_bytes.as_deref().ok_or(SnapError::PasswordRequired)?;
-                                worker_archive
-                                    .by_index_decrypt(job.index, pw)
-                                    .map_err(map_zip_error)?
-                            } else {
-                                worker_archive.by_index(job.index).map_err(map_zip_error)?
-                            };
-
-                            write_stream_optimized(
-                                &mut entry_reader,
-                                &mut out_file,
-                                Some(job.unpacked_size),
-                                job.modified_unix,
-                                cancel,
-                                |chunk| {
-                                    let done_b =
-                                        bytes_done.fetch_add(chunk, Ordering::Relaxed) + chunk;
-                                    let mut guard = last_emit.lock();
-                                    if guard.elapsed().as_millis() >= 33 {
-                                        *guard = Instant::now();
-                                        drop(guard);
-                                        callbacks.on_progress(ProgressEvent {
-                                            phase: TaskPhase::Extracting,
-                                            bytes_done: done_b,
-                                            bytes_total: total_bytes,
-                                            files_done: files_done.load(Ordering::Relaxed),
-                                            files_total: total_files,
-                                            current_item: job.display_name.clone(),
-                                        });
-                                    }
-                                },
-                            )?;
-
-                            let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            let mut guard = last_emit.lock();
-                            if guard.elapsed().as_millis() >= 33 || done_f == total_files {
-                                *guard = Instant::now();
-                                drop(guard);
-                                callbacks.on_progress(ProgressEvent {
-                                    phase: TaskPhase::Extracting,
-                                    bytes_done: bytes_done.load(Ordering::Relaxed),
-                                    bytes_total: total_bytes,
-                                    files_done: done_f,
-                                    files_total: total_files,
-                                    current_item: job.display_name,
-                                });
-                            }
+            buckets.into_par_iter().try_for_each_init(
+                || archive.clone(),
+                |worker_archive, bucket| -> SnapResult<()> {
+                    for job in bucket {
+                        if cancel.is_cancelled() {
+                            return Err(SnapError::Cancelled);
                         }
-                        Ok(())
-                    },
-                )
+
+                        let Some((_final_path, mut out_file)) =
+                            conflict_state.open_target_file(&job.dest_path, policy, callbacks)?
+                        else {
+                            files_done.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+
+                        let mut entry_reader = if job.encrypted {
+                            let pw = pw_bytes.as_deref().ok_or(SnapError::PasswordRequired)?;
+                            worker_archive
+                                .by_index_decrypt(job.index, pw)
+                                .map_err(map_zip_error)?
+                        } else {
+                            worker_archive.by_index(job.index).map_err(map_zip_error)?
+                        };
+
+                        write_stream_optimized(
+                            &mut entry_reader,
+                            &mut out_file,
+                            Some(job.unpacked_size),
+                            job.modified_unix,
+                            cancel,
+                            |chunk| {
+                                let done_b = bytes_done.fetch_add(chunk, Ordering::Relaxed) + chunk;
+                                let mut guard = last_emit.lock();
+                                if guard.elapsed().as_millis() >= 33 {
+                                    *guard = Instant::now();
+                                    drop(guard);
+                                    callbacks.on_progress(ProgressEvent {
+                                        phase: TaskPhase::Extracting,
+                                        bytes_done: done_b,
+                                        bytes_total: total_bytes,
+                                        files_done: files_done.load(Ordering::Relaxed),
+                                        files_total: total_files,
+                                        current_item: job.display_name.clone(),
+                                    });
+                                }
+                            },
+                        )?;
+
+                        let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mut guard = last_emit.lock();
+                        if guard.elapsed().as_millis() >= 33 || done_f == total_files {
+                            *guard = Instant::now();
+                            drop(guard);
+                            callbacks.on_progress(ProgressEvent {
+                                phase: TaskPhase::Extracting,
+                                bytes_done: bytes_done.load(Ordering::Relaxed),
+                                bytes_total: total_bytes,
+                                files_done: done_f,
+                                files_total: total_files,
+                                current_item: job.display_name,
+                            });
+                        }
+                    }
+                    Ok(())
+                },
+            )
         })?;
 
         // Restore directory mtimes bottom-up so child writes don't clobber parent mtimes
@@ -444,7 +443,8 @@ impl ArchiveBackend for ZipBackend {
             if let Some(mtime) = item.modified
                 && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
                 && let Ok(odt) = time::OffsetDateTime::from_unix_timestamp(dur.as_secs() as i64)
-                && let Ok(zdt) = DateTime::try_from(time::PrimitiveDateTime::new(odt.date(), odt.time()))
+                && let Ok(zdt) =
+                    DateTime::try_from(time::PrimitiveDateTime::new(odt.date(), odt.time()))
             {
                 opts = opts.last_modified_time(zdt);
             }
@@ -500,7 +500,10 @@ impl ArchiveBackend for ZipBackend {
         }
 
         let inner = writer.finish().map_err(map_zip_error)?;
-        inner.into_inner().map_err(|e| SnapError::Io(e.into_error()))?.flush()?;
+        inner
+            .into_inner()
+            .map_err(|e| SnapError::Io(e.into_error()))?
+            .flush()?;
         Ok((files_done, bytes_done))
     }
 }
@@ -583,7 +586,14 @@ mod tests {
         let out = tmp.path().join("gbk_out");
         let req = ExtractRequest::quick(out.clone());
         backend
-            .extract(&gbk_zip, &out, None, &req, &CancelToken::new(), &NoopCallbacks)
+            .extract(
+                &gbk_zip,
+                &out,
+                None,
+                &req,
+                &CancelToken::new(),
+                &NoopCallbacks,
+            )
             .unwrap();
         assert_eq!(
             fs::read_to_string(out.join("中文目录/测试报告.txt")).unwrap(),

@@ -157,16 +157,13 @@ impl SnapArcView {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if retry {
-                                        "密码错误，请重试"
-                                    } else {
-                                        "输入压缩包密码"
-                                    }),
-                            )
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(
+                                if retry {
+                                    "密码错误，请重试"
+                                } else {
+                                    "输入压缩包密码"
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_xs()
@@ -179,12 +176,16 @@ impl SnapArcView {
                         h_flex()
                             .justify_end()
                             .gap_2()
-                            .child(Button::new("pw-cancel").ghost().small().label("取消").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_modal = ActiveModal::None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                Button::new("pw-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = ActiveModal::None;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 Button::new("pw-ok")
                                     .primary()

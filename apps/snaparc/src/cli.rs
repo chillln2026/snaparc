@@ -110,7 +110,10 @@ mod tests {
     fn parses_quick_extract_and_double_click_modes() {
         let cfg_preview = AppConfig::default();
         assert_eq!(
-            parse_args(os(&["snaparc.exe", "--quick-extract", "a.zip"]), &cfg_preview),
+            parse_args(
+                os(&["snaparc.exe", "--quick-extract", "a.zip"]),
+                &cfg_preview
+            ),
             Command::QuickExtract(vec![PathBuf::from("a.zip")])
         );
         assert_eq!(

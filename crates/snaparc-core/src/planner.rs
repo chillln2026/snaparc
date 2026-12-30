@@ -72,17 +72,18 @@ pub fn plan_extract_destination(
         }
     } else if let Some(top_dir) = &summary.single_top_dir {
         let candidate = parent_dir.join(top_dir);
-        let (remap, highlight) = if conflict_policy == ConflictPolicy::AutoRename && candidate.exists() {
-            let unique = resolve_unique_dir_path(&candidate);
-            let new_name = unique
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(top_dir)
-                .to_string();
-            (Some((top_dir.clone(), new_name)), unique)
-        } else {
-            (None, candidate)
-        };
+        let (remap, highlight) =
+            if conflict_policy == ConflictPolicy::AutoRename && candidate.exists() {
+                let unique = resolve_unique_dir_path(&candidate);
+                let new_name = unique
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(top_dir)
+                    .to_string();
+                (Some((top_dir.clone(), new_name)), unique)
+            } else {
+                (None, candidate)
+            };
         ExtractPlan {
             output_dir: parent_dir.to_path_buf(),
             remap_top_dir: remap,
@@ -124,10 +125,7 @@ pub fn resolve_unique_file_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str());
     for n in 1..100_000u32 {
         let name = match ext {

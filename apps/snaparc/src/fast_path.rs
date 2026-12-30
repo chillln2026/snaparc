@@ -125,11 +125,7 @@ pub fn run_quick_extract(
     exit_code
 }
 
-pub fn run_quick_compress(
-    format: ArchiveFormat,
-    inputs: Vec<PathBuf>,
-    config: &AppConfig,
-) -> i32 {
+pub fn run_quick_compress(format: ArchiveFormat, inputs: Vec<PathBuf>, config: &AppConfig) -> i32 {
     if inputs.is_empty() {
         return 0;
     }
@@ -185,7 +181,10 @@ pub fn run_quick_compress(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&output_path);
-            show_native_error("SnapArc 压缩失败", &format!("创建 \"{out_name}\" 失败：\n{e}"));
+            show_native_error(
+                "SnapArc 压缩失败",
+                &format!("创建 \"{out_name}\" 失败：\n{e}"),
+            );
             1
         }
     }

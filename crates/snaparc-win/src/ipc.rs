@@ -108,9 +108,8 @@ mod imp {
                     let mut acc = Vec::new();
                     loop {
                         let mut read = 0u32;
-                        let ok =
-                            unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) }
-                                .is_ok();
+                        let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) }
+                            .is_ok();
                         if !ok || read == 0 {
                             break;
                         }

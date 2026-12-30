@@ -209,9 +209,10 @@ impl ArchiveEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let stage_dir = request
-            .destination
-            .join(format!(".snaparc_stage_{}_{}", std::process::id(), nonce));
+        let stage_dir =
+            request
+                .destination
+                .join(format!(".snaparc_stage_{}_{}", std::process::id(), nonce));
         fs::create_dir_all(to_long_path(&stage_dir))?;
 
         let extract_res = backend.extract(path, &stage_dir, None, request, cancel, callbacks);
@@ -351,22 +352,41 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let s1 = engine
-            .extract(&scattered_zip, &ExtractRequest::quick(dest.clone()), &cancel, &NoopCallbacks)
+            .extract(
+                &scattered_zip,
+                &ExtractRequest::quick(dest.clone()),
+                &cancel,
+                &NoopCallbacks,
+            )
             .unwrap();
         assert_eq!(s1.highlight_path, dest.join("loose_pack"));
-        assert_eq!(fs::read_to_string(dest.join("loose_pack/a.txt")).unwrap(), "alpha");
+        assert_eq!(
+            fs::read_to_string(dest.join("loose_pack/a.txt")).unwrap(),
+            "alpha"
+        );
 
         // Second quick extract -> auto-renames to `loose_pack (1)` without overwriting!
         let s2 = engine
-            .extract(&scattered_zip, &ExtractRequest::quick(dest.clone()), &cancel, &NoopCallbacks)
+            .extract(
+                &scattered_zip,
+                &ExtractRequest::quick(dest.clone()),
+                &cancel,
+                &NoopCallbacks,
+            )
             .unwrap();
         assert_eq!(s2.highlight_path, dest.join("loose_pack (1)"));
-        assert_eq!(fs::read_to_string(dest.join("loose_pack (1)/b.txt")).unwrap(), "beta");
+        assert_eq!(
+            fs::read_to_string(dest.join("loose_pack (1)/b.txt")).unwrap(),
+            "beta"
+        );
 
         // 2. Disguised extension -> Magic Bytes sniffing still detects ZIP
         let disguised = tmp.path().join("mystery.bin");
         fs::copy(&scattered_zip, &disguised).unwrap();
-        assert_eq!(engine.detect_format(&disguised).unwrap(), ArchiveFormat::Zip);
+        assert_eq!(
+            engine.detect_format(&disguised).unwrap(),
+            ArchiveFormat::Zip
+        );
     }
 
     #[test]
@@ -397,9 +417,17 @@ mod tests {
 
         let dest = tmp.path().join("dest_tzst");
         let summary = engine
-            .extract(&tzst, &ExtractRequest::quick(dest.clone()), &cancel, &NoopCallbacks)
+            .extract(
+                &tzst,
+                &ExtractRequest::quick(dest.clone()),
+                &cancel,
+                &NoopCallbacks,
+            )
             .unwrap();
         assert_eq!(summary.highlight_path, dest.join("my_app"));
-        assert_eq!(fs::read_to_string(dest.join("my_app/run.txt")).unwrap(), "ok");
+        assert_eq!(
+            fs::read_to_string(dest.join("my_app/run.txt")).unwrap(),
+            "ok"
+        );
     }
 }

@@ -56,8 +56,14 @@ pub fn to_long_path(path: &Path) -> PathBuf {
     let mut out: Vec<u16> = Vec::with_capacity(normalized.len() + 8);
     if normalized.len() >= 2 && normalized[0] == b'\\' as u16 && normalized[1] == b'\\' as u16 {
         out.extend_from_slice(&[
-            b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16,
-            b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16,
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
         ]);
         out.extend_from_slice(&normalized[2..]);
     } else {
@@ -89,10 +95,7 @@ pub fn transform_segments(
             .collect();
         if !prefix_parts.is_empty()
             && out.len() >= prefix_parts.len()
-            && out
-                .iter()
-                .zip(prefix_parts.iter())
-                .all(|(a, b)| a == b)
+            && out.iter().zip(prefix_parts.iter()).all(|(a, b)| a == b)
         {
             out.drain(0..prefix_parts.len());
         }

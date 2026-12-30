@@ -173,10 +173,7 @@ impl ArchiveFormat {
         if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
             return Some(Self::TarGz);
         }
-        if lower.ends_with(".tar.zst")
-            || lower.ends_with(".tar.zstd")
-            || lower.ends_with(".tzst")
-        {
+        if lower.ends_with(".tar.zst") || lower.ends_with(".tar.zstd") || lower.ends_with(".tzst") {
             return Some(Self::TarZst);
         }
         if lower.ends_with(".zip")
@@ -293,7 +290,10 @@ mod tests {
             Some(ArchiveFormat::SevenZ)
         );
         assert_eq!(
-            ArchiveFormat::detect_from_magic(&[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00], None),
+            ArchiveFormat::detect_from_magic(
+                &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00],
+                None
+            ),
             Some(ArchiveFormat::Rar)
         );
         assert_eq!(
@@ -301,7 +301,10 @@ mod tests {
             Some(ArchiveFormat::TarGz)
         );
         assert_eq!(
-            ArchiveFormat::detect_from_magic(&[0x28, 0xB5, 0x2F, 0xFD], Some(Path::new("a.tar.zst"))),
+            ArchiveFormat::detect_from_magic(
+                &[0x28, 0xB5, 0x2F, 0xFD],
+                Some(Path::new("a.tar.zst"))
+            ),
             Some(ArchiveFormat::TarZst)
         );
     }

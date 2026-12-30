@@ -61,15 +61,15 @@ mod imp {
     use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NORMAL, TaskbarList};
     use windows::Win32::UI::WindowsAndMessaging::{
         BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-        DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA,
-        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-        GetWindowTextW, HTCAPTION, HTCLIENT, IDC_ARROW, IDNO, IDYES, LoadCursorW, MB_ICONERROR,
-        MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOZORDER, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP,
-        WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-        WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, GetClientRect,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+        HTCAPTION, HTCLIENT, IDC_ARROW, IDNO, IDYES, LoadCursorW, MB_ICONERROR, MB_ICONQUESTION,
+        MB_OK, MB_YESNOCANCEL, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+        SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_NCHITTEST, WM_PAINT,
+        WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
     use windows::core::{PCWSTR, w};
 
@@ -173,8 +173,18 @@ mod imp {
                     g.acrylic,
                 )
             };
-            let (title, item, frac, bytes_done, bytes_total, files_done, files_total, secs, dark, acrylic) =
-                snapshot;
+            let (
+                title,
+                item,
+                frac,
+                bytes_done,
+                bytes_total,
+                files_done,
+                files_total,
+                secs,
+                dark,
+                acrylic,
+            ) = snapshot;
 
             // Update taskbar progress bar
             if let Some(ref tb) = self.taskbar {
@@ -217,26 +227,71 @@ mod imp {
                 }
             };
             let border = if dark {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.14,
+                }
             } else {
-                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.12 }
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.12,
+                }
             };
             let text_primary = if dark {
-                D2D1_COLOR_F { r: 0.95, g: 0.96, b: 0.98, a: 1.0 }
+                D2D1_COLOR_F {
+                    r: 0.95,
+                    g: 0.96,
+                    b: 0.98,
+                    a: 1.0,
+                }
             } else {
-                D2D1_COLOR_F { r: 0.10, g: 0.11, b: 0.14, a: 1.0 }
+                D2D1_COLOR_F {
+                    r: 0.10,
+                    g: 0.11,
+                    b: 0.14,
+                    a: 1.0,
+                }
             };
             let text_muted = if dark {
-                D2D1_COLOR_F { r: 0.66, g: 0.70, b: 0.76, a: 1.0 }
+                D2D1_COLOR_F {
+                    r: 0.66,
+                    g: 0.70,
+                    b: 0.76,
+                    a: 1.0,
+                }
             } else {
-                D2D1_COLOR_F { r: 0.38, g: 0.41, b: 0.47, a: 1.0 }
+                D2D1_COLOR_F {
+                    r: 0.38,
+                    g: 0.41,
+                    b: 0.47,
+                    a: 1.0,
+                }
             };
             let track_color = if dark {
-                D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }
+                D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.12,
+                }
             } else {
-                D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.09,
+                }
             };
-            let accent = D2D1_COLOR_F { r: 0.15, g: 0.56, b: 0.98, a: 1.0 };
+            let accent = D2D1_COLOR_F {
+                r: 0.15,
+                g: 0.56,
+                b: 0.98,
+                a: 1.0,
+            };
 
             let speed = (bytes_done as f64 / secs) as u64;
             let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -262,13 +317,7 @@ mod imp {
                 rt.BeginDraw();
                 rt.Clear(Some(&bg));
 
-                if let (
-                    Ok(border_br),
-                    Ok(primary_br),
-                    Ok(muted_br),
-                    Ok(track_br),
-                    Ok(accent_br),
-                ) = (
+                if let (Ok(border_br), Ok(primary_br), Ok(muted_br), Ok(track_br), Ok(accent_br)) = (
                     rt.CreateSolidColorBrush(&border, None),
                     rt.CreateSolidColorBrush(&text_primary, None),
                     rt.CreateSolidColorBrush(&text_muted, None),
@@ -484,7 +533,8 @@ mod imp {
                     let ctx = unsafe { &*ptr };
                     let mut rc = RECT::default();
                     unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
+                        let _ =
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
                     }
                     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
                     let scale = dpi / 96.0;
@@ -657,7 +707,12 @@ mod imp {
                 Some(hinst),
                 None,
             ) {
-                SendMessageW(lbl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(
+                    lbl,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
 
             let Ok(edit) = CreateWindowExW(
@@ -685,7 +740,12 @@ mod imp {
                 let _ = DeleteObject(bg_brush.into());
                 return None;
             };
-            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(
+                edit,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
 
             if let Ok(ok_btn) = CreateWindowExW(
                 Default::default(),
@@ -694,7 +754,9 @@ mod imp {
                 WS_CHILD
                     | WS_VISIBLE
                     | WS_TABSTOP
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        BS_DEFPUSHBUTTON as u32,
+                    ),
                 182,
                 84,
                 78,
@@ -706,7 +768,12 @@ mod imp {
                 Some(hinst),
                 None,
             ) {
-                SendMessageW(ok_btn, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(
+                    ok_btn,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
 
             if let Ok(cancel_btn) = CreateWindowExW(
@@ -741,7 +808,11 @@ mod imp {
                 result: None,
                 done: false,
             });
-            SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut *state as *mut PwDialogState) as isize);
+            SetWindowLongPtrW(
+                dlg,
+                GWLP_USERDATA,
+                (&mut *state as *mut PwDialogState) as isize,
+            );
             let _ = SetFocus(Some(edit));
 
             let mut msg = MSG::default();
@@ -793,7 +864,12 @@ mod imp {
         let t = to_wide(title);
         let m = to_wide(message);
         unsafe {
-            MessageBoxW(None, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONERROR);
+            MessageBoxW(
+                None,
+                PCWSTR(m.as_ptr()),
+                PCWSTR(t.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -973,7 +1049,11 @@ mod imp {
                         taskbar,
                         cancel_btn_rect: D2D_RECT_F::default(),
                     });
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx as *mut HudWindowCtx) as isize);
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWLP_USERDATA,
+                        (&mut *ctx as *mut HudWindowCtx) as isize,
+                    );
 
                     *hwnd_bg.lock() = hwnd.0 as isize;
                     let _ = ShowWindow(hwnd, SW_HIDE);

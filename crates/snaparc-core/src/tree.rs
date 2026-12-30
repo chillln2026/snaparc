@@ -398,8 +398,7 @@ impl VirtualTreeBuilder {
             self.tree.total_files += 1;
             self.tree.total_unpacked_bytes =
                 self.tree.total_unpacked_bytes.saturating_add(unpacked_size);
-            self.tree.total_packed_bytes =
-                self.tree.total_packed_bytes.saturating_add(packed_size);
+            self.tree.total_packed_bytes = self.tree.total_packed_bytes.saturating_add(packed_size);
 
             // Roll up file sizes to ancestor directories for quick folder size display
             let mut anc = parent;
@@ -538,7 +537,16 @@ mod tests {
         for i in 0..count {
             let dir = format!("dir_{:03}", i / 1000);
             let file = format!("item_{i:06}.dat");
-            builder.insert_entry(&[dir, file], false, false, false, i as u32, 1024, 512, 1700000000);
+            builder.insert_entry(
+                &[dir, file],
+                false,
+                false,
+                false,
+                i as u32,
+                1024,
+                512,
+                1700000000,
+            );
         }
         let tree = builder.finish();
         assert_eq!(tree.total_files(), count as u64);

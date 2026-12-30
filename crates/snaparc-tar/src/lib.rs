@@ -31,7 +31,9 @@ impl TarBackend {
         let buffered = BufReader::with_capacity(IO_BUF_SIZE, file);
         match self.format {
             ArchiveFormat::Tar => Ok(Box::new(buffered)),
-            ArchiveFormat::TarGz | ArchiveFormat::Gzip => Ok(Box::new(MultiGzDecoder::new(buffered))),
+            ArchiveFormat::TarGz | ArchiveFormat::Gzip => {
+                Ok(Box::new(MultiGzDecoder::new(buffered)))
+            }
             ArchiveFormat::TarZst | ArchiveFormat::Zstd => {
                 let dec = zstd::stream::read::Decoder::new(buffered)?;
                 Ok(Box::new(dec))
@@ -65,14 +67,7 @@ impl TarBackend {
             let mtime = header.mtime().unwrap_or(0) as i64;
 
             builder.insert_entry(
-                &segments,
-                is_dir,
-                false,
-                is_symlink,
-                idx as u32,
-                size,
-                size,
-                mtime,
+                &segments, is_dir, false, is_symlink, idx as u32, size, size, mtime,
             );
         }
 
@@ -99,7 +94,9 @@ impl TarBackend {
         let inner_name = strip_archive_stem(path);
         let segments = sanitize_archive_path(&inner_name)?;
         let mut builder = VirtualTreeBuilder::with_capacity(2);
-        builder.insert_entry(&segments, false, false, false, 0, file_size, file_size, mtime);
+        builder.insert_entry(
+            &segments, false, false, false, 0, file_size, file_size, mtime,
+        );
 
         Ok(OpenedArchive {
             path: path.to_path_buf(),
