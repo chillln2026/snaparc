@@ -1,0 +1,122 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/snaparc-core",
+    "crates/snaparc-zip",
+    "crates/snaparc-7z",
+    "crates/snaparc-tar",
+    "crates/snaparc-rar",
+    "crates/snaparc-engine",
+    "crates/snaparc-win",
+    "crates/snaparc-ui",
+    "apps/snaparc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+authors = ["chillln2026 <315382734+chillln2026@users.noreply.github.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Guccen/snaparc"
+description = "SnapArc — 高颜值、低内存、高性能的 Windows 10 单文件轻量解压缩软件"
+
+[workspace.dependencies]
+# Internal workspace crates
+snaparc-core = { path = "crates/snaparc-core" }
+snaparc-zip = { path = "crates/snaparc-zip" }
+snaparc-7z = { path = "crates/snaparc-7z" }
+snaparc-tar = { path = "crates/snaparc-tar" }
+snaparc-rar = { path = "crates/snaparc-rar" }
+snaparc-engine = { path = "crates/snaparc-engine" }
+snaparc-win = { path = "crates/snaparc-win" }
+snaparc-ui = { path = "crates/snaparc-ui" }
+
+# Memory allocator
+mimalloc = "3.7"
+
+# Archive codecs
+zip = { version = "9.10", default-features = false, features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate-flate2-zlib-rs",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "time",
+    "zstd",
+] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = [
+    "aes256",
+    "bzip2",
+    "compress",
+    "deflate",
+    "lz4",
+    "ppmd",
+    "util",
+    "zstd",
+] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+zstd = { version = "0.14.6", default-features = false, features = ["arrays", "legacy", "zstdmt"] }
+unrar-rs = { version = "0.17.1", default-features = false, features = ["crypto-rust"] }
+
+# Parallelism, text encoding, utilities
+rayon = "1.12"
+encoding_rs = "0.8.44"
+chardetng = "1.0"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+filetime = "0.2"
+tempfile = "3.15"
+time = "0.3"
+walkdir = "2.5"
+
+# GUI (GPUI + GPUI Kit, unified with windows 0.62)
+gpui-kit = { version = "1.2.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
+
+# Windows 10 native APIs (unified at 0.62 with gpui_platform_windows)
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
