@@ -1,0 +1,16 @@
+[package]
+name = "snaparc-tar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Streaming TAR, TAR.GZ (zlib-rs), TAR.ZST (zstdmt), GZIP, and ZSTD backend for SnapArc"
+
+[dependencies]
+flate2.workspace = true
+snaparc-core.workspace = true
+tar.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
