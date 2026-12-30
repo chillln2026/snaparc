@@ -2,14 +2,6 @@
 resolver = "3"
 members = [
     "crates/snaparc-core",
-    "crates/snaparc-zip",
-    "crates/snaparc-7z",
-    "crates/snaparc-tar",
-    "crates/snaparc-rar",
-    "crates/snaparc-engine",
-    "crates/snaparc-win",
-    "crates/snaparc-ui",
-    "apps/snaparc",
 ]
 
 [workspace.package]

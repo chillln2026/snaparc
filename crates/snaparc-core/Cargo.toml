@@ -1,0 +1,18 @@
+[package]
+name = "snaparc-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core types, low-memory virtual file tree, security sanitizer, encoding repair, and smart extraction planner for SnapArc"
+
+[dependencies]
+chardetng.workspace = true
+encoding_rs.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
