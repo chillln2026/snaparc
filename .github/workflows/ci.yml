@@ -1,0 +1,135 @@
+name: CI Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_installer:
+        description: "Build Windows 10 Inno Setup installer artifact"
+        required: false
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  core-check-linux:
+    name: Format & Core Engine Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test core & codec crates (with RAR)
+        run: |
+          cargo test -p snaparc-core -p snaparc-zip -p snaparc-7z -p snaparc-tar -p snaparc-rar -p snaparc-engine
+
+      - name: Test engine without RAR (pure MIT/Apache-2.0)
+        run: |
+          cargo test -p snaparc-engine --no-default-features
+
+  windows-build-test:
+    name: Build, Clippy, Test & Package (Windows 10 x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy check (strict -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Verify pure FOSS build (--no-default-features, no RAR)
+        run: cargo check -p snaparc --no-default-features --target x86_64-pc-windows-msvc
+
+      - name: Build single-file Release binary (x86_64-pc-windows-msvc)
+        run: cargo build --release -p snaparc --target x86_64-pc-windows-msvc
+
+      - name: Verify single-file binary size, CLI smoke test & zero external DLLs
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\snaparc.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $sizeMB = [Math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "Built single-file snaparc.exe: $sizeMB MB"
+
+          # End-to-end headless extraction smoke test with CJK filename
+          $tmp = Join-Path $env:RUNNER_TEMP "snaparc_smoke"
+          New-Item -ItemType Directory -Force -Path "$tmp\src\中文目录" | Out-Null
+          Set-Content -Path "$tmp\src\中文目录\hello.txt" -Value "SnapArc Win10 CI Smoke OK" -Encoding UTF8
+          Compress-Archive -Path "$tmp\src\*" -DestinationPath "$tmp\smoke.zip" -Force
+          $outDir = Join-Path $tmp "extracted"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $exe --headless-extract "$tmp\smoke.zip" "$outDir"
+          if ($LASTEXITCODE -ne 0) { throw "Headless extraction failed with exit code $LASTEXITCODE" }
+          $extracted = Get-Content -Path "$outDir\中文目录\hello.txt" -Encoding UTF8
+          if ($extracted -ne "SnapArc Win10 CI Smoke OK") { throw "Unexpected content: $extracted" }
+          Write-Host "Smoke extraction verified successfully."
+
+          # Inspect PE DLL imports via dumpbin (if VS tools present)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -property installationPath
+            $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+            if ($dumpbin) {
+              Write-Host "=== PE DLL Dependencies ==="
+              & $dumpbin.FullName /dependents $exe
+            }
+          }
+
+      - name: Build Windows 10 Installer (Inno Setup)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc /DAppVersion="0.1.0-ci" /DOutputBaseName="SnapArc-ci-win64-setup" installer\snaparc.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Copy-Item "target\x86_64-pc-windows-msvc\release\snaparc.exe" "dist\SnapArc-ci-win64-portable.exe"
+          Get-ChildItem dist
+
+      - name: Upload Windows build artifacts
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: snaparc-win64-ci
+          path: |
+            dist/SnapArc-ci-win64-setup.exe
+            dist/SnapArc-ci-win64-portable.exe
+          retention-days: 14

@@ -1,0 +1,182 @@
+name: Release Windows Installer & Portable
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.1.0)"
+        required: true
+        type: string
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+      build_foss_variant:
+        description: "Also build pure MIT/Apache-2.0 portable binary without RAR"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  release-windows:
+    name: Build & Publish SnapArc Release (Win10 x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.version }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not $tag.StartsWith("v")) {
+            $tag = "v$tag"
+          }
+          $bare = $tag.TrimStart("v")
+          Write-Output "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "bare=$bare" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Publishing SnapArc release $tag (bare=$bare)"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy & full test suite gate
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build single-file Release binary (default with RAR5 read-only)
+        run: cargo build --release -p snaparc --target x86_64-pc-windows-msvc
+
+      - name: Smoke test compiled snaparc.exe
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\snaparc.exe"
+          $tmp = Join-Path $env:RUNNER_TEMP "snaparc_rel_smoke"
+          New-Item -ItemType Directory -Force -Path "$tmp\src\测试包" | Out-Null
+          Set-Content -Path "$tmp\src\测试包\verify.txt" -Value "SnapArc Release Smoke OK" -Encoding UTF8
+          Compress-Archive -Path "$tmp\src\*" -DestinationPath "$tmp\verify.zip" -Force
+          $outDir = Join-Path $tmp "out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $exe --headless-extract "$tmp\verify.zip" "$outDir"
+          if ($LASTEXITCODE -ne 0) { throw "Release smoke test failed" }
+          $content = Get-Content -Path "$outDir\测试包\verify.txt" -Encoding UTF8
+          if ($content -ne "SnapArc Release Smoke OK") { throw "Content mismatch: $content" }
+
+      - name: Prepare Release directory & copy portable binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = "${{ steps.ver.outputs.tag }}"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\snaparc.exe" "dist\SnapArc-$tag-win64-portable.exe"
+
+      - name: Build Inno Setup Windows 10 Installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = $cand }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $bare = "${{ steps.ver.outputs.bare }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          & $iscc /DAppVersion="$bare" /DOutputBaseName="SnapArc-$tag-win64-setup" installer\snaparc.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC installer build failed" }
+
+      - name: Build pure MIT/Apache-2.0 FOSS binary (without RAR)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_foss_variant }}
+        shell: pwsh
+        run: |
+          cargo build --release -p snaparc --no-default-features --target x86_64-pc-windows-msvc
+          $tag = "${{ steps.ver.outputs.tag }}"
+          Copy-Item "target\x86_64-pc-windows-msvc\release\snaparc.exe" "dist\SnapArc-$tag-win64-portable-foss.exe"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem dist\*.exe | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $lines | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ASCII
+          Get-Content dist\SHA256SUMS.txt
+          Get-ChildItem dist | Select-Object Name, @{N='SizeMB';E={[Math]::Round($_.Length/1MB,2)}}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $setupSize = [Math]::Round((Get-Item "dist\SnapArc-$tag-win64-setup.exe").Length / 1MB, 2)
+          $portSize = [Math]::Round((Get-Item "dist\SnapArc-$tag-win64-portable.exe").Length / 1MB, 2)
+
+          $notes = @"
+          ## SnapArc $tag (Windows 10 x64)
+
+          高颜值、低内存、高性能、单文件轻量的 Rust Windows 10 解压缩软件。
+
+          ### 交付产物
+          - **Windows 安装包（推荐）**：`SnapArc-$tag-win64-setup.exe` ($setupSize MB)
+            - 支持免管理员权限安装、一键勾选注册 **Win10 一级置顶「一键解压」右键菜单**与常见格式关联，卸载自动彻底清理注册表。
+          - **单文件便携版**：`SnapArc-$tag-win64-portable.exe` ($portSize MB)
+            - 零外部依赖（无需 `7z.dll` / WebView2），开箱即用。
+          - **纯开源便携版（无 RAR 模块）**：`SnapArc-$tag-win64-portable-foss.exe`（仅含 MIT / Apache-2.0 依赖）。
+          - **校验文件**：`SHA256SUMS.txt`
+
+          ### 核心特性
+          - **格式支持**：ZIP（`zlib-rs` SIMD + Rayon 多核并行）、7z（纯 Rust `sevenz-rust2` + 多核 LZMA2 + AES-256）、TAR / TAR.GZ / TAR.ZST / GZ / ZST、RAR4/RAR5 加密与分卷只读浏览解压（独立 Cargo feature 解耦）。
+          - **一键解压快速通道**：跳过主窗口初始化，120ms 静默阈值 + 原生 Win32/Direct2D 亚克力悬浮进度条 + 任务栏进度 + 智能解压与防覆盖自动重命名 + 解压后打开目录/移入回收站。
+          - **低内存与安全**：48 字节/节点 Flat Arena 虚拟文件树、老旧 ZIP GBK/GB18030 中文乱码自动修复、Zip Slip 路径穿越拦截、`\\?\` 长路径与 Win10 NTFS 写入专项优化。
+          - **现代极简 UI**：基于 GPUI + GPUI Kit 打造无边框自定义标题栏、Win10 Acrylic 亚克力/纯色切换、跟随系统深浅色、拖入打开与原生 OLE 拖出解压。
+          "@
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          $preFlag = @()
+          if ("${{ inputs.prerelease }}" -eq "true") {
+            $preFlag = @("--prerelease")
+          }
+
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag dist\* --clobber
+            gh release edit $tag --notes-file $notesFile
+          } else {
+            gh release create $tag dist\* `
+              --target "${{ github.sha }}" `
+              --title "SnapArc $tag" `
+              --notes-file $notesFile `
+              @preFlag
+          }
