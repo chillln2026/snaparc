@@ -6,6 +6,7 @@ members = [
     "crates/snaparc-7z",
     "crates/snaparc-tar",
     "crates/snaparc-rar",
+    "crates/snaparc-engine",
 ]
 
 [workspace.package]

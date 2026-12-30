@@ -1,0 +1,21 @@
+[package]
+name = "snaparc-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Unified archive engine with format sniffing, Smart Extract orchestration, and optional RAR decoupling"
+
+[features]
+default = ["rar"]
+rar = ["dep:snaparc-rar"]
+
+[dependencies]
+snaparc-7z.workspace = true
+snaparc-core.workspace = true
+snaparc-rar = { workspace = true, optional = true }
+snaparc-tar.workspace = true
+snaparc-zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
