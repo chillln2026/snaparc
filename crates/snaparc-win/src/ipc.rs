@@ -2,7 +2,7 @@
 //! right-click invocations into a single ordered extraction HUD instead of spawning N
 //! overlapping windows and thrashing NTFS simultaneously.
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, unbounded};
 use std::path::PathBuf;
 
 pub enum BatchRole {
@@ -17,7 +17,8 @@ pub enum BatchRole {
 
 #[cfg(windows)]
 mod imp {
-    use super::{BatchRole, Sender, unbounded};
+    use super::{BatchRole, unbounded};
+    use crossbeam_channel::Sender;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
