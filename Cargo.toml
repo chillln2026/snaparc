@@ -5,6 +5,7 @@ members = [
     "crates/snaparc-zip",
     "crates/snaparc-7z",
     "crates/snaparc-tar",
+    "crates/snaparc-rar",
 ]
 
 [workspace.package]

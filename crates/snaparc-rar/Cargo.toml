@@ -1,0 +1,14 @@
+[package]
+name = "snaparc-rar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Decoupled read-only RAR4/RAR5/encrypted/multi-volume backend backed by pure-Rust unrar-rs"
+
+[dependencies]
+snaparc-core.workspace = true
+unrar-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
