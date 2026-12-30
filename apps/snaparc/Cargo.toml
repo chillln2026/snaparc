@@ -1,0 +1,23 @@
+[package]
+name = "snaparc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[features]
+default = ["rar"]
+rar = ["snaparc-engine/rar", "snaparc-ui/rar"]
+
+[dependencies]
+mimalloc.workspace = true
+snaparc-core.workspace = true
+snaparc-engine.workspace = true
+snaparc-ui.workspace = true
+snaparc-win.workspace = true
+
+[build-dependencies]
+embed-resource = "3.0"

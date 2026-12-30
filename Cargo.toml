@@ -9,6 +9,7 @@ members = [
     "crates/snaparc-engine",
     "crates/snaparc-win",
     "crates/snaparc-ui",
+    "apps/snaparc",
 ]
 
 [workspace.package]
@@ -69,13 +70,8 @@ parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 thiserror = "2.0"
-anyhow = "1.0"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-filetime = "0.2"
 tempfile = "3.15"
 time = "0.3"
-walkdir = "2.5"
 
 # GUI (GPUI + GPUI Kit, unified with windows 0.62)
 gpui-kit = { version = "1.2.0", default-features = false, features = [
