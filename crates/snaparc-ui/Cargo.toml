@@ -1,0 +1,20 @@
+[package]
+name = "snaparc-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Modern minimalist Windows 10 desktop UI for SnapArc built with GPUI and GPUI Kit"
+
+[features]
+default = ["rar"]
+rar = ["snaparc-engine/rar"]
+
+[dependencies]
+crossbeam-channel.workspace = true
+gpui-kit.workspace = true
+parking_lot.workspace = true
+snaparc-core.workspace = true
+snaparc-engine.workspace = true
+snaparc-win.workspace = true
+time.workspace = true

@@ -8,6 +8,7 @@ members = [
     "crates/snaparc-rar",
     "crates/snaparc-engine",
     "crates/snaparc-win",
+    "crates/snaparc-ui",
 ]
 
 [workspace.package]
