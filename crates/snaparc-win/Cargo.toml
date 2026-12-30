@@ -1,0 +1,16 @@
+[package]
+name = "snaparc-win"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Windows 10 native integration: Level-1 context menu, Acrylic/DWM, D2D1 millisecond HUD, Recycle Bin, and OLE drag-out"
+
+[dependencies]
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+snaparc-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
