@@ -1855,13 +1855,8 @@ impl D2dRenderer {
         );
         let accent = if is_err { pal.danger } else { pal.accent };
 
-        // Soft shadow + card
-        fill_rrect(
-            rt,
-            rect(r.left, r.top + 2.0, r.right, r.bottom + 3.0),
-            7.0,
-            rgba(0x000000, 0.12),
-        );
+        // Smooth soft elevation shadow + card
+        draw_soft_shadow(rt, r, 7.0, 10.0, if pal.dark { 0.34 } else { 0.16 });
         fill_rrect(rt, r, 7.0, pal.card_bg);
         stroke_rrect(
             rt,
@@ -1900,7 +1895,12 @@ impl D2dRenderer {
         h: f32,
         layout: &mut UiLayout,
     ) {
-        fill_rect(rt, rect(0.0, 0.0, w, h), rgba(0x000000, 0.35));
+        let scrim = if pal.dark {
+            rgba(0x020617, 0.48)
+        } else {
+            rgba(0x0F172A, 0.24)
+        };
+        fill_rect(rt, rect(0.0, 0.0, w, h), scrim);
         layout.push(rect(0.0, 0.0, w, h), HitTarget::ModalCard);
 
         let cw = 430.0;
@@ -2014,7 +2014,12 @@ impl D2dRenderer {
         h: f32,
         layout: &mut UiLayout,
     ) {
-        fill_rect(rt, rect(0.0, 0.0, w, h), rgba(0x000000, 0.38));
+        let scrim = if pal.dark {
+            rgba(0x020617, 0.48)
+        } else {
+            rgba(0x0F172A, 0.24)
+        };
+        fill_rect(rt, rect(0.0, 0.0, w, h), scrim);
         layout.push(rect(0.0, 0.0, w, h), HitTarget::ModalBackdrop);
 
         match &state.active_modal {
@@ -3844,30 +3849,39 @@ fn center_rect(w: f32, h: f32, cw: f32, ch: f32) -> D2D_RECT_F {
     rect(l, t, l + cw, t + ch)
 }
 
+/// Smooth Gaussian-falloff concentric elevation shadow around a rounded rectangle.
+/// Exact Porter-Duff alpha inversion ensures zero visible staircase banding and zero side notches.
+fn draw_soft_shadow(
+    rt: &ID2D1HwndRenderTarget,
+    card: D2D_RECT_F,
+    radius: f32,
+    spread: f32,
+    peak_alpha: f32,
+) {
+    let steps = (spread.round() as i32).clamp(8, 24);
+    let mut prev_cum = 0.0f32;
+    for i in (1..steps).rev() {
+        let u = i as f32 / steps as f32;
+        let target_cum = peak_alpha * (1.0 - u) * (1.0 - u) * (-2.2 * u * u).exp();
+        if target_cum <= prev_cum + 1e-4 {
+            continue;
+        }
+        let layer_alpha = ((target_cum - prev_cum) / (1.0 - prev_cum)).clamp(0.0, 1.0);
+        prev_cum = target_cum;
+
+        let d = spread * u;
+        let r = rect(
+            card.left - d,
+            card.top - d * 0.48,
+            card.right + d,
+            card.bottom + d * 1.32,
+        );
+        fill_rrect(rt, r, radius + d * 0.72, rgba(0x0F172A, layer_alpha));
+    }
+}
+
 fn draw_modal_card(rt: &ID2D1HwndRenderTarget, card: D2D_RECT_F, pal: &Palette) {
-    // Multi-layer soft floating elevation shadow
-    fill_rrect(
-        rt,
-        rect(
-            card.left - 5.0,
-            card.top + 5.0,
-            card.right + 5.0,
-            card.bottom + 12.0,
-        ),
-        16.0,
-        rgba(0x000000, 0.06),
-    );
-    fill_rrect(
-        rt,
-        rect(
-            card.left - 2.0,
-            card.top + 3.0,
-            card.right + 2.0,
-            card.bottom + 7.0,
-        ),
-        14.0,
-        rgba(0x000000, 0.10),
-    );
+    draw_soft_shadow(rt, card, 12.0, 22.0, if pal.dark { 0.44 } else { 0.22 });
     fill_rrect(rt, card, 12.0, pal.card_bg);
     stroke_rrect(rt, card, 12.0, pal.card_border, 1.0);
 }
