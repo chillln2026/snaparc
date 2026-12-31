@@ -1,22 +1,23 @@
 mod positioned;
 
 use crate::positioned::PositionedFile;
+use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use snaparc_core::{
-    ArchiveBackend, ArchiveFormat, BatchNameDecoder, CancelToken, CompressRequest,
-    CompressionLevel, ConflictState, EncodingOverride, ExtractRequest, OpenOptions, OpenedArchive,
-    ProgressEvent, SnapError, SnapResult, TaskCallbacks, TaskPhase, VirtualTreeBuilder,
-    collect_compress_inputs, precreate_directories, safe_join, sanitize_archive_path, to_long_path,
-    transform_segments, write_stream_optimized,
+    ArchiveBackend, ArchiveFormat, ArchiveInputItem, BatchNameDecoder, CancelToken,
+    CompressRequest, CompressionLevel, ConflictState, EncodingOverride, ExtractRequest,
+    OpenOptions, OpenedArchive, ProgressEvent, SnapError, SnapResult, TaskCallbacks, TaskPhase,
+    VirtualTreeBuilder, collect_compress_inputs, precreate_directories, safe_join,
+    sanitize_archive_path, to_long_path, transform_segments, write_stream_optimized,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 use zip::result::ZipError;
-use zip::write::SimpleFileOptions;
+use zip::write::{FileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 const ZIP_FLAG_UTF8: u16 = 1 << 11;
@@ -463,88 +464,250 @@ impl ArchiveBackend for ZipBackend {
         }
 
         let out_file = File::create(to_long_path(&request.output_path))?;
-        let mut writer = ZipWriter::new(BufWriter::with_capacity(256 * 1024, out_file));
+        let mut writer = ZipWriter::new(BufWriter::with_capacity(512 * 1024, out_file));
 
-        let (method, level) = match request.level {
-            CompressionLevel::Store => (CompressionMethod::Stored, None),
-            CompressionLevel::Fast => (CompressionMethod::Deflated, Some(1)),
-            CompressionLevel::Normal => (CompressionMethod::Deflated, Some(6)),
-            CompressionLevel::Maximum => (CompressionMethod::Deflated, Some(9)),
-        };
-
-        let mut base_opts = SimpleFileOptions::default().compression_method(method);
-        if let Some(lvl) = level {
-            base_opts = base_opts.compression_level(Some(lvl));
+        let mut dirs: Vec<ArchiveInputItem> = Vec::new();
+        let mut files: Vec<ArchiveInputItem> = Vec::new();
+        for item in items {
+            if item.is_dir {
+                dirs.push(item);
+            } else {
+                files.push(item);
+            }
         }
 
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut bytes_done = 0u64;
-        let mut files_done = 0u64;
-        let mut last_emit = Instant::now();
-
-        for item in items {
+        // Write directory entries first.
+        for dir in dirs {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
-
-            let mut opts = base_opts;
-            if let Some(mtime) = item.modified
-                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-                && let Ok(odt) = time::OffsetDateTime::from_unix_timestamp(dur.as_secs() as i64)
-                && let Ok(zdt) =
-                    DateTime::try_from(time::PrimitiveDateTime::new(odt.date(), odt.time()))
-            {
-                opts = opts.last_modified_time(zdt);
-            }
-
-            if item.is_dir {
-                writer
-                    .add_directory(&item.archive_path, opts)
-                    .map_err(map_zip_error)?;
-                continue;
-            }
-
-            if let Some(ref pw) = request.password {
-                opts = opts.with_aes_encryption(AesMode::Aes256, pw);
-            }
-
+            let opts = build_entry_options(&dir, CompressionLevel::Store, None);
             writer
-                .start_file(&item.archive_path, opts)
+                .add_directory(&dir.archive_path, opts)
                 .map_err(map_zip_error)?;
+        }
 
-            let mut src = File::open(to_long_path(&item.disk_path))?;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(SnapError::Cancelled);
-                }
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&buf[..n])?;
-                bytes_done += n as u64;
-                if last_emit.elapsed().as_millis() >= 33 {
-                    last_emit = Instant::now();
-                    callbacks.on_progress(ProgressEvent {
-                        phase: TaskPhase::Compressing,
-                        bytes_done,
-                        bytes_total: total_bytes,
-                        files_done,
-                        files_total: total_files,
-                        current_item: item.archive_path.clone(),
-                    });
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+
+        let started = Instant::now();
+        let bytes_done = AtomicU64::new(0);
+        let files_done = AtomicU64::new(0);
+        let last_emit_ms = AtomicU64::new(0);
+        let password = request.password.as_deref();
+
+        // Store mode or single-file/single-core archives stream directly with minimal memory (~10 MB).
+        if request.level == CompressionLevel::Store || threads <= 1 || files.len() <= 1 {
+            let mut buf = vec![0u8; 256 * 1024];
+            for item in files {
+                stream_file_into_zip(
+                    &mut writer,
+                    &item,
+                    request.level,
+                    password,
+                    &mut buf,
+                    cancel,
+                    &bytes_done,
+                    &files_done,
+                    total_bytes,
+                    total_files,
+                    started,
+                    &last_emit_ms,
+                    callbacks,
+                )?;
+            }
+        } else {
+            // Bounded-memory multi-threaded compression pipeline:
+            // - Very large files (> 48 MB) stream directly on the writer thread concurrently while
+            //   background workers compress the remaining files into bounded in-memory ZIP fragments.
+            // - Medium files (2..=48 MB) become individual LPT-ordered worker tasks.
+            // - Small files (<= 2 MB) pack into compact micro-batches (<= 32 files / <= 2 MB) to
+            //   amortize `merge_archive` overhead.
+            const STREAM_DIRECT_THRESHOLD: u64 = 48 * 1024 * 1024;
+            const BATCH_MAX_FILES: usize = 32;
+            const BATCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+            const WORKER_BUF_SIZE: usize = 128 * 1024;
+
+            let mut huge_files: Vec<ArchiveInputItem> = Vec::new();
+            let mut small_files: Vec<ArchiveInputItem> = Vec::new();
+            let mut batches: Vec<Vec<ArchiveInputItem>> = Vec::new();
+
+            for item in files {
+                if item.size > STREAM_DIRECT_THRESHOLD {
+                    huge_files.push(item);
+                } else if item.size > BATCH_MAX_BYTES {
+                    batches.push(vec![item]);
+                } else {
+                    small_files.push(item);
                 }
             }
 
-            files_done += 1;
-            callbacks.on_progress(ProgressEvent {
-                phase: TaskPhase::Compressing,
-                bytes_done,
-                bytes_total: total_bytes,
-                files_done,
-                files_total: total_files,
-                current_item: item.archive_path,
-            });
+            let mut cur_batch: Vec<ArchiveInputItem> = Vec::new();
+            let mut cur_bytes = 0u64;
+            for item in small_files {
+                let overflow = !cur_batch.is_empty()
+                    && (cur_batch.len() >= BATCH_MAX_FILES
+                        || cur_bytes.saturating_add(item.size) > BATCH_MAX_BYTES);
+                if overflow {
+                    batches.push(std::mem::take(&mut cur_batch));
+                    cur_bytes = 0;
+                }
+                cur_bytes = cur_bytes.saturating_add(item.size);
+                cur_batch.push(item);
+            }
+            if !cur_batch.is_empty() {
+                batches.push(cur_batch);
+            }
+
+            // Schedule largest parallel batches first for balanced multi-core tail.
+            batches
+                .sort_unstable_by_key(|b| std::cmp::Reverse(b.iter().map(|i| i.size).sum::<u64>()));
+
+            if batches.is_empty() {
+                let mut buf = vec![0u8; 256 * 1024];
+                for item in huge_files {
+                    stream_file_into_zip(
+                        &mut writer,
+                        &item,
+                        request.level,
+                        password,
+                        &mut buf,
+                        cancel,
+                        &bytes_done,
+                        &files_done,
+                        total_bytes,
+                        total_files,
+                        started,
+                        &last_emit_ms,
+                        callbacks,
+                    )?;
+                }
+            } else {
+                // Leave 1 core for the writer thread if it is concurrently deflating huge files.
+                let worker_threads = if huge_files.is_empty() {
+                    threads
+                } else {
+                    (threads - 1).max(1)
+                };
+                // Strict bounded queue caps total in-flight compressed buffers.
+                let (tx, rx) = bounded::<SnapResult<Vec<u8>>>(worker_threads);
+                let abort = AtomicBool::new(false);
+
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(worker_threads)
+                    .build()
+                    .map_err(|e| SnapError::Backend(e.to_string()))?;
+
+                let writer_res: SnapResult<()> = std::thread::scope(|scope| {
+                    let level = request.level;
+                    let bytes_ref = &bytes_done;
+                    let files_ref = &files_done;
+                    let emit_ref = &last_emit_ms;
+                    let abort_ref = &abort;
+
+                    let producer = scope.spawn(move || {
+                        pool.install(|| {
+                            batches.into_par_iter().for_each_init(
+                                || vec![0u8; WORKER_BUF_SIZE],
+                                |buf, batch| {
+                                    if abort_ref.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                                        return;
+                                    }
+                                    let res = compress_batch_to_memory(
+                                        &batch,
+                                        level,
+                                        password,
+                                        buf,
+                                        cancel,
+                                        bytes_ref,
+                                        files_ref,
+                                        total_bytes,
+                                        total_files,
+                                        started,
+                                        emit_ref,
+                                        callbacks,
+                                    );
+                                    match res {
+                                        Ok(zip_bytes) => {
+                                            if tx.send(Ok(zip_bytes)).is_err() {
+                                                abort_ref.store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            abort_ref.store(true, Ordering::Relaxed);
+                                            let _ = tx.send(Err(e));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        drop(tx);
+                    });
+
+                    // Concurrently stream huge files (> 48 MB) directly to disk while workers run.
+                    let mut stream_res: SnapResult<()> = Ok(());
+                    if !huge_files.is_empty() {
+                        let mut buf = vec![0u8; 256 * 1024];
+                        for item in huge_files {
+                            if let Err(e) = stream_file_into_zip(
+                                &mut writer,
+                                &item,
+                                request.level,
+                                password,
+                                &mut buf,
+                                cancel,
+                                &bytes_done,
+                                &files_done,
+                                total_bytes,
+                                total_files,
+                                started,
+                                &last_emit_ms,
+                                callbacks,
+                            ) {
+                                abort.store(true, Ordering::Relaxed);
+                                stream_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    if stream_res.is_ok() {
+                        for msg in rx {
+                            if cancel.is_cancelled() {
+                                abort.store(true, Ordering::Relaxed);
+                                stream_res = Err(SnapError::Cancelled);
+                                break;
+                            }
+                            match msg {
+                                Ok(segment_bytes) => {
+                                    let seg = ZipArchive::new(Cursor::new(segment_bytes))
+                                        .map_err(map_zip_error)?;
+                                    if let Err(e) = writer.merge_archive(seg).map_err(map_zip_error)
+                                    {
+                                        abort.store(true, Ordering::Relaxed);
+                                        stream_res = Err(e);
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    abort.store(true, Ordering::Relaxed);
+                                    stream_res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        drop(rx);
+                    }
+
+                    let _ = producer.join();
+                    stream_res
+                });
+
+                writer_res?;
+            }
         }
 
         let inner = writer.finish().map_err(map_zip_error)?;
@@ -552,8 +715,237 @@ impl ArchiveBackend for ZipBackend {
             .into_inner()
             .map_err(|e| SnapError::Io(e.into_error()))?
             .flush()?;
-        Ok((files_done, bytes_done))
+
+        let final_files = files_done.load(Ordering::Relaxed);
+        let final_bytes = bytes_done.load(Ordering::Relaxed);
+        callbacks.on_progress(ProgressEvent {
+            phase: TaskPhase::Compressing,
+            bytes_done: final_bytes,
+            bytes_total: total_bytes,
+            files_done: final_files,
+            files_total: total_files,
+            current_item: String::new(),
+        });
+        Ok((final_files, final_bytes))
     }
+}
+
+fn should_auto_store(archive_path: &str, level: CompressionLevel) -> bool {
+    match level {
+        CompressionLevel::Store => true,
+        CompressionLevel::Maximum => false,
+        CompressionLevel::Fast | CompressionLevel::Normal => {
+            let fname = archive_path.rsplit('/').next().unwrap_or(archive_path);
+            let Some((_, ext)) = fname.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else {
+                return false;
+            };
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "zip"
+                    | "7z"
+                    | "rar"
+                    | "gz"
+                    | "tgz"
+                    | "zst"
+                    | "zstd"
+                    | "xz"
+                    | "bz2"
+                    | "lz4"
+                    | "br"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+                    | "gif"
+                    | "avif"
+                    | "heic"
+                    | "mp4"
+                    | "mkv"
+                    | "mov"
+                    | "webm"
+                    | "mp3"
+                    | "aac"
+                    | "flac"
+                    | "ogg"
+                    | "opus"
+                    | "m4a"
+                    | "woff2"
+            )
+        }
+    }
+}
+
+fn build_entry_options<'a>(
+    item: &ArchiveInputItem,
+    level: CompressionLevel,
+    password: Option<&'a str>,
+) -> FileOptions<'a, 'a, ()> {
+    let (method, lvl) =
+        if item.is_dir || item.size == 0 || should_auto_store(&item.archive_path, level) {
+            (CompressionMethod::Stored, None)
+        } else {
+            match level {
+                CompressionLevel::Store => (CompressionMethod::Stored, None),
+                CompressionLevel::Fast => (CompressionMethod::Deflated, Some(1)),
+                CompressionLevel::Normal => (CompressionMethod::Deflated, Some(6)),
+                CompressionLevel::Maximum => (CompressionMethod::Deflated, Some(9)),
+            }
+        };
+
+    let mut opts = SimpleFileOptions::default().compression_method(method);
+    if let Some(l) = lvl {
+        opts = opts.compression_level(Some(l));
+    }
+    if let Some(mtime) = item.modified
+        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+        && let Ok(odt) = time::OffsetDateTime::from_unix_timestamp(dur.as_secs() as i64)
+        && let Ok(zdt) = DateTime::try_from(time::PrimitiveDateTime::new(odt.date(), odt.time()))
+    {
+        opts = opts.last_modified_time(zdt);
+    }
+    if !item.is_dir
+        && let Some(pw) = password
+        && !pw.is_empty()
+    {
+        opts = opts.with_aes_encryption(AesMode::Aes256, pw);
+    }
+    opts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_emit_compress_progress(
+    started: Instant,
+    last_emit_ms: &AtomicU64,
+    bytes_done: u64,
+    total_bytes: u64,
+    files_done: u64,
+    total_files: u64,
+    item_name: &str,
+    force: bool,
+    callbacks: &dyn TaskCallbacks,
+) {
+    let elapsed = started.elapsed().as_millis() as u64;
+    let prev = last_emit_ms.load(Ordering::Relaxed);
+    if force
+        || (elapsed.saturating_sub(prev) >= 33
+            && last_emit_ms
+                .compare_exchange(prev, elapsed, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok())
+    {
+        callbacks.on_progress(ProgressEvent {
+            phase: TaskPhase::Compressing,
+            bytes_done,
+            bytes_total: total_bytes,
+            files_done,
+            files_total: total_files,
+            current_item: item_name.to_string(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_file_into_zip<W: Write + io::Seek>(
+    writer: &mut ZipWriter<W>,
+    item: &ArchiveInputItem,
+    level: CompressionLevel,
+    password: Option<&str>,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    bytes_done: &AtomicU64,
+    files_done: &AtomicU64,
+    total_bytes: u64,
+    total_files: u64,
+    started: Instant,
+    last_emit_ms: &AtomicU64,
+    callbacks: &dyn TaskCallbacks,
+) -> SnapResult<()> {
+    if cancel.is_cancelled() {
+        return Err(SnapError::Cancelled);
+    }
+    let opts = build_entry_options(item, level, password);
+    writer
+        .start_file(&item.archive_path, opts)
+        .map_err(map_zip_error)?;
+
+    let mut src = File::open(to_long_path(&item.disk_path))?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SnapError::Cancelled);
+        }
+        let n = src.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        let done_b = bytes_done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        maybe_emit_compress_progress(
+            started,
+            last_emit_ms,
+            done_b,
+            total_bytes,
+            files_done.load(Ordering::Relaxed),
+            total_files,
+            &item.archive_path,
+            false,
+            callbacks,
+        );
+    }
+
+    let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+    maybe_emit_compress_progress(
+        started,
+        last_emit_ms,
+        bytes_done.load(Ordering::Relaxed),
+        total_bytes,
+        done_f,
+        total_files,
+        &item.archive_path,
+        done_f == total_files,
+        callbacks,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_batch_to_memory(
+    batch: &[ArchiveInputItem],
+    level: CompressionLevel,
+    password: Option<&str>,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    bytes_done: &AtomicU64,
+    files_done: &AtomicU64,
+    total_bytes: u64,
+    total_files: u64,
+    started: Instant,
+    last_emit_ms: &AtomicU64,
+    callbacks: &dyn TaskCallbacks,
+) -> SnapResult<Vec<u8>> {
+    let est_in: u64 = batch.iter().map(|i| i.size).sum();
+    let init_cap = (est_in / 2).clamp(16 * 1024, 8 * 1024 * 1024) as usize;
+    let cursor = Cursor::new(Vec::with_capacity(init_cap));
+    let mut mem_writer = ZipWriter::new(cursor);
+
+    for item in batch {
+        stream_file_into_zip(
+            &mut mem_writer,
+            item,
+            level,
+            password,
+            buf,
+            cancel,
+            bytes_done,
+            files_done,
+            total_bytes,
+            total_files,
+            started,
+            last_emit_ms,
+            callbacks,
+        )?;
+    }
+
+    let finished = mem_writer.finish().map_err(map_zip_error)?;
+    Ok(finished.into_inner())
 }
 
 #[cfg(test)]

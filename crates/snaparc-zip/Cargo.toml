@@ -7,8 +7,8 @@ license.workspace = true
 description = "High-performance multi-threaded ZIP backend with zlib-rs SIMD and GBK filename repair"
 
 [dependencies]
+crossbeam-channel.workspace = true
 encoding_rs.workspace = true
-parking_lot.workspace = true
 rayon.workspace = true
 snaparc-core.workspace = true
 time.workspace = true

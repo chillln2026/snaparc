@@ -1019,8 +1019,8 @@ dependencies = [
 name = "snaparc-zip"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "encoding_rs",
- "parking_lot",
  "rayon",
  "snaparc-core",
  "tempfile",
