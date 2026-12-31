@@ -62,6 +62,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win10-x64
+          cache-on-failure: true
 
       - name: Run Clippy & full test suite gate
         run: |
