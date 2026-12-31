@@ -22,8 +22,8 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceMaterial {
-    #[default]
     Acrylic,
+    #[default]
     Solid,
 }
 
@@ -66,7 +66,7 @@ impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            material: SurfaceMaterial::Acrylic,
+            material: SurfaceMaterial::Solid,
             show_status_bar: true,
             show_sidebar_tree: true,
         }

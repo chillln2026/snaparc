@@ -1,9 +1,77 @@
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use parking_lot::Mutex;
 use snaparc_core::{
     ArchiveFormat, CancelToken, CompressionLevel, EncodingOverride, OpenedArchive, ProgressEvent,
     SortField, TaskCallbacks, VirtualTree,
 };
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Waker};
+
+/// Event-driven wakeup primitive bridging background threads into GPUI with 0% idle polling.
+#[derive(Clone, Default)]
+pub struct BgSignal {
+    notified: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl BgSignal {
+    pub fn notify(&self) {
+        self.notified.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().take() {
+            waker.wake();
+        }
+    }
+
+    pub async fn wait(&self) {
+        struct WaitFuture<'a>(&'a BgSignal);
+
+        impl Future for WaitFuture<'_> {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+                if self.0.notified.swap(false, Ordering::AcqRel) {
+                    return Poll::Ready(());
+                }
+                *self.0.waker.lock() = Some(cx.waker().clone());
+                if self.0.notified.swap(false, Ordering::AcqRel) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        WaitFuture(self).await
+    }
+}
+
+/// Sender paired with an async wakeup signal so UI never polls on a timer when idle.
+#[derive(Clone)]
+pub struct BgSender {
+    tx: Sender<BgMessage>,
+    signal: BgSignal,
+}
+
+impl BgSender {
+    pub fn send(&self, msg: BgMessage) {
+        let _ = self.tx.send(msg);
+        self.signal.notify();
+    }
+}
+
+pub fn bg_channel() -> (BgSender, Receiver<BgMessage>, BgSignal) {
+    let (tx, rx) = unbounded();
+    let signal = BgSignal::default();
+    let sender = BgSender {
+        tx,
+        signal: signal.clone(),
+    };
+    (sender, rx, signal)
+}
 
 /// Flattened row for the left collapsible directory tree sidebar.
 #[derive(Debug, Clone)]
@@ -97,12 +165,12 @@ impl Default for CompressModalState {
 
 /// Bridges `TaskCallbacks` from background engine threads into the GPUI UI message channel.
 pub struct UiProgressBridge {
-    pub tx: Sender<BgMessage>,
+    pub tx: BgSender,
 }
 
 impl TaskCallbacks for UiProgressBridge {
     fn on_progress(&self, event: ProgressEvent) {
-        let _ = self.tx.send(BgMessage::Progress(event));
+        self.tx.send(BgMessage::Progress(event));
     }
 }
 

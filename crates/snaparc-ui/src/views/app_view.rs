@@ -1,9 +1,9 @@
 use crate::state::{
-    ActiveModal, ActiveTask, BgMessage, CompressModalState, FileDialogResult, SidebarDirRow,
-    UiProgressBridge, build_sidebar_rows, encoding_label, format_unix_timestamp,
-    next_encoding_override, next_sort_field_state,
+    ActiveModal, ActiveTask, BgMessage, BgSender, CompressModalState, FileDialogResult,
+    SidebarDirRow, UiProgressBridge, bg_channel, build_sidebar_rows, encoding_label,
+    format_unix_timestamp, next_encoding_override, next_sort_field_state,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::Receiver;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Sizable, TitleBar,
     button::{Button, ButtonVariants},
@@ -20,7 +20,7 @@ use snaparc_core::{
     SurfaceMaterial, ThemeMode, format_bytes,
 };
 use snaparc_engine::{ArchiveEngine, quick_extract_default_dest};
-use snaparc_win::{drag_out, fs_shell, shell_menu};
+use snaparc_win::{drag_out, fs_shell, shell_menu, theme_dwm};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -50,7 +50,7 @@ pub struct SnapArcView {
     pub(crate) file_dialog_open: bool,
     pub(crate) context_menu_registered: bool,
     pub(crate) file_assoc_registered: bool,
-    pub(crate) bg_tx: Sender<BgMessage>,
+    pub(crate) bg_tx: BgSender,
     pub(crate) bg_rx: Receiver<BgMessage>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
@@ -64,7 +64,7 @@ impl SnapArcView {
     ) -> Self {
         let encoding_override =
             EncodingOverride::from_config_str(&config.quick_extract.default_encoding);
-        let (bg_tx, bg_rx) = unbounded();
+        let (bg_tx, bg_rx, bg_signal) = bg_channel();
 
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索压缩包内文件..."));
@@ -134,12 +134,10 @@ impl SnapArcView {
             _subscriptions: vec![search_sub, pw_sub],
         };
 
-        // Background message poller (60 Hz while tasks active, lightweight idle wakeup)
+        // Event-driven background message receiver (0% idle CPU, wakes immediately on message)
         cx.spawn(async move |weak, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(30))
-                    .await;
+                bg_signal.wait().await;
                 let keep_going = weak
                     .update(cx, |this, cx| {
                         this.drain_bg_messages(cx);
@@ -173,6 +171,12 @@ impl SnapArcView {
             ThemeMode::Light => Theme::change(GpuiThemeMode::Light, Some(window), cx),
             ThemeMode::Dark => Theme::change(GpuiThemeMode::Dark, Some(window), cx),
         }
+    }
+
+    pub(crate) fn apply_material(&self, window: &mut Window) {
+        window.set_background_appearance(crate::effective_window_background(
+            self.config.appearance.material,
+        ));
     }
 
     pub(crate) fn persist_config(&self) {
@@ -242,7 +246,7 @@ impl SnapArcView {
                     std::thread::spawn(move || {
                         match drag_out::start_ole_file_drag(paths) {
                             Ok(true) => {
-                                let _ = tx.send(BgMessage::TaskSuccess {
+                                tx.send(BgMessage::TaskSuccess {
                                     toast: "已成功拖出解压到目标位置".to_string(),
                                     highlight_path: None,
                                     open_folder: false,
@@ -251,7 +255,7 @@ impl SnapArcView {
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                let _ = tx.send(BgMessage::Error(format!("拖出解压失败：{e}")));
+                                tx.send(BgMessage::Error(format!("拖出解压失败：{e}")));
                             }
                         }
                         // Give Explorer a short window to finish reading staged files before cleanup
@@ -358,22 +362,22 @@ impl SnapArcView {
             };
             match engine.inspect(&path, &opts) {
                 Ok(opened) => {
-                    let _ = tx.send(BgMessage::Opened(Box::new(opened)));
+                    tx.send(BgMessage::Opened(Box::new(opened)));
                 }
                 Err(SnapError::PasswordRequired) => {
-                    let _ = tx.send(BgMessage::NeedPassword {
+                    tx.send(BgMessage::NeedPassword {
                         archive_path: path,
                         retry: false,
                     });
                 }
                 Err(SnapError::WrongPassword) => {
-                    let _ = tx.send(BgMessage::NeedPassword {
+                    tx.send(BgMessage::NeedPassword {
                         archive_path: path,
                         retry: true,
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::Error(format!("打开失败：{e}")));
+                    tx.send(BgMessage::Error(format!("打开失败：{e}")));
                 }
             }
         });
@@ -408,7 +412,7 @@ impl SnapArcView {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let picked = fs_shell::pick_archive_file_dialog_with_owner("打开压缩包", owner);
-            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::OpenArchive(
+            tx.send(BgMessage::DialogClosed(FileDialogResult::OpenArchive(
                 picked,
             )));
         });
@@ -423,7 +427,7 @@ impl SnapArcView {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let picked = fs_shell::pick_files_for_compress_with_owner("选择要压缩的文件", owner);
-            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::AddCompressFiles(
+            tx.send(BgMessage::DialogClosed(FileDialogResult::AddCompressFiles(
                 picked,
             )));
         });
@@ -438,7 +442,7 @@ impl SnapArcView {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let picked = fs_shell::pick_folder_dialog_with_owner("选择要压缩的文件夹", owner);
-            let _ = tx.send(BgMessage::DialogClosed(
+            tx.send(BgMessage::DialogClosed(
                 FileDialogResult::AddCompressFolder(picked),
             ));
         });
@@ -453,7 +457,7 @@ impl SnapArcView {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let dest = fs_shell::pick_folder_dialog_with_owner("选择解压目标文件夹", owner);
-            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::ExtractTo {
+            tx.send(BgMessage::DialogClosed(FileDialogResult::ExtractTo {
                 dest,
                 selected_only,
             }));
@@ -552,7 +556,7 @@ impl SnapArcView {
                     } else {
                         Vec::new()
                     };
-                    let _ = tx.send(BgMessage::TaskSuccess {
+                    tx.send(BgMessage::TaskSuccess {
                         toast: format!(
                             "解压完成：{} 个文件（{}），耗时 {} ms",
                             summary.files_extracted,
@@ -565,22 +569,22 @@ impl SnapArcView {
                     });
                 }
                 Err(SnapError::PasswordRequired) => {
-                    let _ = tx.send(BgMessage::NeedPassword {
+                    tx.send(BgMessage::NeedPassword {
                         archive_path: path,
                         retry: false,
                     });
                 }
                 Err(SnapError::WrongPassword) => {
-                    let _ = tx.send(BgMessage::NeedPassword {
+                    tx.send(BgMessage::NeedPassword {
                         archive_path: path,
                         retry: true,
                     });
                 }
                 Err(SnapError::Cancelled) => {
-                    let _ = tx.send(BgMessage::Error("已取消解压".to_string()));
+                    tx.send(BgMessage::Error("已取消解压".to_string()));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::Error(format!("解压失败：{e}")));
+                    tx.send(BgMessage::Error(format!("解压失败：{e}")));
                 }
             }
         });
@@ -653,14 +657,14 @@ impl SnapArcView {
                         .flatten()
                         .filter_map(|e| e.ok().map(|entry| entry.path()))
                         .collect();
-                    let _ = tx.send(BgMessage::DragPrepared {
+                    tx.send(BgMessage::DragPrepared {
                         temp_root,
                         paths: top_paths,
                     });
                 }
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&temp_root);
-                    let _ = tx.send(BgMessage::Error(format!("拖出准备失败：{e}")));
+                    tx.send(BgMessage::Error(format!("拖出准备失败：{e}")));
                 }
             }
         });
@@ -707,7 +711,7 @@ impl SnapArcView {
         std::thread::spawn(move || {
             let output_path =
                 fs_shell::pick_save_archive_dialog_with_owner("保存压缩包", &default_name, owner);
-            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::SaveCompress(
+            tx.send(BgMessage::DialogClosed(FileDialogResult::SaveCompress(
                 output_path,
             )));
         });
@@ -765,7 +769,7 @@ impl SnapArcView {
                     } else {
                         100.0
                     };
-                    let _ = tx.send(BgMessage::TaskSuccess {
+                    tx.send(BgMessage::TaskSuccess {
                         toast: format!(
                             "压缩完成：{} 个文件 → {}（压缩比 {:.1}%，{} ms）",
                             summary.files_archived,
@@ -779,10 +783,10 @@ impl SnapArcView {
                     });
                 }
                 Err(SnapError::Cancelled) => {
-                    let _ = tx.send(BgMessage::Error("已取消压缩".to_string()));
+                    tx.send(BgMessage::Error("已取消压缩".to_string()));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMessage::Error(format!("压缩失败：{e}")));
+                    tx.send(BgMessage::Error(format!("压缩失败：{e}")));
                 }
             }
         });
@@ -974,17 +978,23 @@ impl SnapArcView {
                                 .xsmall()
                                 .icon(IconName::Palette)
                                 .label(if acrylic { "亚克力" } else { "纯色" })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.config.appearance.material =
                                         match this.config.appearance.material {
                                             SurfaceMaterial::Acrylic => SurfaceMaterial::Solid,
                                             SurfaceMaterial::Solid => SurfaceMaterial::Acrylic,
                                         };
+                                    this.apply_material(window);
                                     this.persist_config();
-                                    this.toast = Some((
-                                        "材质偏好已保存（新开窗口或重绘生效）".to_string(),
-                                        false,
-                                    ));
+                                    if this.config.appearance.material == SurfaceMaterial::Acrylic
+                                        && !theme_dwm::supports_hardware_backdrop()
+                                    {
+                                        this.toast = Some((
+                                            "Windows 10 上为避免拖动卡顿已自动保持原生纯色渲染"
+                                                .to_string(),
+                                            false,
+                                        ));
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -1777,11 +1787,12 @@ impl SnapArcView {
 
 impl Render for SnapArcView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_acrylic = self.config.appearance.material == SurfaceMaterial::Acrylic;
+        let use_translucent = self.config.appearance.material == SurfaceMaterial::Acrylic
+            && theme_dwm::supports_hardware_backdrop();
         let (bg, fg, border, primary, danger) = {
             let theme = cx.theme();
-            let bg = if is_acrylic {
-                theme.background.opacity(0.84)
+            let bg = if use_translucent {
+                theme.background.opacity(0.86)
             } else {
                 theme.background
             };

@@ -687,11 +687,14 @@ impl SnapArcView {
                                                 } else {
                                                     b.outline()
                                                 };
-                                                b.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.config.appearance.material = mat;
-                                                    this.persist_config();
-                                                    cx.notify();
-                                                }))
+                                                b.on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.config.appearance.material = mat;
+                                                        this.apply_material(window);
+                                                        this.persist_config();
+                                                        cx.notify();
+                                                    },
+                                                ))
                                             },
                                         ),
                                     ),
