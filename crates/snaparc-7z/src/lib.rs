@@ -82,8 +82,8 @@ impl ArchiveBackend for SevenZBackend {
         let file = File::open(&long)?;
         let file_size = file.metadata()?.len();
         let pw = make_password(options.password.as_deref());
-        let reader =
-            ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw).map_err(map_sz_error)?;
+        let reader = ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw)
+            .map_err(map_sz_error)?;
 
         let archive = reader.archive();
         let encrypted_archive = archive_has_encrypted_blocks(archive);
