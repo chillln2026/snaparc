@@ -118,7 +118,7 @@ mod imp {
     const TIMER_SHOW_HUD: usize = 101;
     const TIMER_TICK_UI: usize = 102;
 
-    const HUD_WIDTH_DIP: f32 = 468.0;
+    const HUD_WIDTH_DIP: f32 = 496.0;
     const HUD_HEIGHT_DIP: f32 = 204.0;
     const HUD_TITLE_H: f32 = 34.0;
     const HUD_FOOTER_H: f32 = 48.0;
@@ -698,16 +698,20 @@ mod imp {
                 stroke_rrect(&rt, panel, 6.0, panel_border, 1.0);
 
                 let pw = panel.right - panel.left;
-                let col_w = pw / 4.0;
+                let weights = [0.21f32, 0.22, 0.24, 0.33];
                 let metrics = [
                     ("剩余时间", eta_text.as_str()),
                     ("实时速度", speed_text.as_str()),
                     ("文件进度", files_text.as_str()),
                     ("数据进度", data_text.as_str()),
                 ];
+                let mut cx0 = panel.left;
                 for (i, (label, val)) in metrics.iter().enumerate() {
-                    let cx0 = panel.left + col_w * i as f32;
-                    let cx1 = cx0 + col_w;
+                    let cx1 = if i + 1 == metrics.len() {
+                        panel.right
+                    } else {
+                        cx0 + pw * weights[i]
+                    };
                     if i > 0 {
                         draw_vline(&rt, cx0, panel.top + 8.0, panel.bottom - 8.0, panel_border);
                     }
@@ -715,16 +719,17 @@ mod imp {
                         &rt,
                         &self.fmt_xs,
                         label,
-                        rect(cx0 + 8.0, panel.top + 5.0, cx1 - 6.0, panel.top + 22.0),
+                        rect(cx0 + 10.0, panel.top + 5.0, cx1 - 6.0, panel.top + 22.0),
                         text_muted,
                     );
                     draw_text(
                         &rt,
                         &self.fmt_xs_bold,
                         val,
-                        rect(cx0 + 8.0, panel.top + 22.0, cx1 - 6.0, panel.bottom - 5.0),
+                        rect(cx0 + 10.0, panel.top + 22.0, cx1 - 6.0, panel.bottom - 5.0),
                         text_primary,
                     );
+                    cx0 = cx1;
                 }
 
                 // 4. Footer Bar: Elapsed time + 「后台运行」 + 「取消」
