@@ -82,8 +82,8 @@ impl ArchiveBackend for SevenZBackend {
         let file = File::open(&long)?;
         let file_size = file.metadata()?.len();
         let pw = make_password(options.password.as_deref());
-        let reader = ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw)
-            .map_err(map_sz_error)?;
+        let reader =
+            ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw).map_err(map_sz_error)?;
 
         let archive = reader.archive();
         let encrypted_archive = archive_has_encrypted_blocks(archive);
@@ -596,16 +596,20 @@ fn build_block_methods(
             ]
         }
         CompressionLevel::Normal => {
-            // Preset 4 uses 4 MB Bt4 dictionary (~45 MB/worker); capping at 4 workers keeps
-            // peak RAM bounded (~140-170 MB) while achieving full multi-core throughput.
+            // Preset 4 (Normal Bt4) with 2 MB dictionary keeps per-worker encoder memory around
+            // ~24 MB so up to 4 parallel workers stay around ~140 MB peak WS while matching
+            // multi-core native C++ throughput.
+            const NORMAL_DICT: u32 = 2 * 1024 * 1024;
             let mt_threads = threads.min(4);
-            let opt = if block_bytes >= 6 * 1024 * 1024 && mt_threads > 1 {
+            let opt = if block_bytes >= 4 * 1024 * 1024 && mt_threads > 1 {
                 let chunk =
-                    (block_bytes / u64::from(mt_threads)).clamp(4 * 1024 * 1024, 12 * 1024 * 1024);
-                Lzma2Options::from_level_mt(4, mt_threads, chunk)
+                    (block_bytes / u64::from(mt_threads)).clamp(2 * 1024 * 1024, 8 * 1024 * 1024);
+                let mut o = Lzma2Options::from_level_mt(4, mt_threads, chunk);
+                o.set_dictionary_size(NORMAL_DICT);
+                o
             } else {
                 let mut o = Lzma2Options::from_level(4);
-                o.set_dictionary_size(block_bytes.clamp(64 * 1024, 4 * 1024 * 1024) as u32);
+                o.set_dictionary_size(block_bytes.clamp(64 * 1024, u64::from(NORMAL_DICT)) as u32);
                 o
             };
             vec![

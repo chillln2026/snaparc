@@ -591,8 +591,9 @@ impl ArchiveBackend for ZipBackend {
                 } else {
                     (threads - 1).max(1)
                 };
-                // Strict bounded queue caps total in-flight compressed buffers.
-                let (tx, rx) = bounded::<SnapResult<Vec<u8>>>(worker_threads);
+                // Tight bounded(1) queue caps in-flight compressed buffers so peak RAM stays low
+                // even while the main thread is streaming a huge >48 MB entry directly to disk.
+                let (tx, rx) = bounded::<SnapResult<Vec<u8>>>(1);
                 let abort = AtomicBool::new(false);
 
                 let pool = rayon::ThreadPoolBuilder::new()
