@@ -1,11 +1,11 @@
-﻿; SnapArc Windows 10/11 (x64) Installer Script (Inno Setup 6)
+; SnapArc Windows 10/11 (x64) Installer Script (Inno Setup 6)
 ; Compiles SnapArc single-file executable into a lightweight native Windows installer
 ; with smart default install path (non-system fixed drive Program Files\SnapArc first,
 ; C:\Program Files\SnapArc fallback), automatic previous-install detection, clean-before-install
 ; upgrades, and strict user settings preservation (`%APPDATA%\SnapArc\config.toml` / `snaparc.toml`).
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #ifndef SourceExe

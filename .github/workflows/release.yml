@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v0.1.0)"
+        description: "Release version tag (e.g. v0.1.1)"
         required: true
         type: string
-        default: "v0.1.0"
+        default: "v0.1.1"
       prerelease:
         description: "Mark as pre-release"
         required: false
@@ -171,9 +171,9 @@ jobs:
 
           ### 核心特性
           - **格式支持**：ZIP（`zlib-rs` SIMD + Rayon 多核并行）、7z（纯 Rust `sevenz-rust2` + 多核 LZMA2 + AES-256）、TAR / TAR.GZ / TAR.ZST / GZ / ZST、RAR4/RAR5 加密与分卷只读浏览解压（独立 Cargo feature 解耦）。
-          - **一键解压快速通道**：跳过主窗口初始化，120ms 静默阈值 + 原生 Win32/Direct2D 亚克力悬浮进度条 + 任务栏进度 + 智能解压与防覆盖自动重命名 + 解压后打开目录/移入回收站。
-          - **低内存与安全**：48 字节/节点 Flat Arena 虚拟文件树、老旧 ZIP GBK/GB18030 中文乱码自动修复、Zip Slip 路径穿越拦截、`\\?\` 长路径与 Win10 NTFS 写入专项优化。
-          - **原生轻量 UI**：基于纯原生 Win32 + Direct2D/DirectWrite 打造无边框圆角窗口、天蓝浅色/深色主题切换、跟随系统深浅色、压缩包/本地目录无缝浏览与拖入打开打包。
+          - **独立进度窗口与快速通道**：主窗口与右键触发的解压/压缩均运行于非阻塞独立进度窗口（天蓝渐变标题栏、8-bit 抗锯齿圆角、实时速度/剩余时间/文件与数据进度、支持「后台运行」）；`--quick-extract` 跳过主窗口冷启动，120ms 内完成的小包静默落盘退出，同步 Win10 任务栏绿色进度与智能防覆盖重命名。
+          - **低内存与高性能内核**：多核并行 ZIP（LPT 调度 + 64KB 读缓冲 + 有界内存管线）、7z 扩展名聚类分块固实压缩与自适应 LZMA2 字典/线程、48 字节/节点 Flat Arena 虚拟文件树、老旧 ZIP GBK/GB18030 中文乱码修复、Zip Slip 防护与 Win10 NTFS 写入专项优化。
+          - **原生轻量 UI**：基于纯原生 Win32 + Direct2D/DirectWrite 打造 8-bit 抗锯齿圆角无边框窗口、平滑多层高斯弹窗阴影、新版「解压到」弹窗（实时磁盘剩余空间与两列选项）、天蓝浅色/暗色主题切换，以及压缩包与本地目录无缝切换浏览。
           "@
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
