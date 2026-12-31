@@ -51,24 +51,30 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD,
-    GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsWindowVisible,
-    IsZoomed, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU,
+    HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_SETFONT,
+    WM_SETICON, WM_SETTEXT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WNDPROC, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const WM_APP_BG: u32 = WM_APP + 10;
+// Undocumented UxTheme non-client classic-chrome draw messages sent on WS_CAPTION windows
+// (especially when Win10 SetWindowRgn disables DWM NC rendering). Swallowing them prevents
+// Windows from painting a legacy Classic/Win95 titlebar over our Direct2D header.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 const TIMER_TOAST: usize = 201;
 
 const ID_SEARCH_EDIT: isize = 1001;
@@ -1997,16 +2003,57 @@ unsafe extern "system" fn main_wnd_proc(
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut MainWindowCtx;
 
     match msg {
-        WM_NCCALCSIZE if wparam.0 != 0 => unsafe {
-            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-            let saved_top = params.rgrc[0].top;
-            let saved_left = params.rgrc[0].left;
-            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-            params.rgrc[0].top = saved_top;
-            if IsZoomed(hwnd).as_bool() {
-                params.rgrc[0].top += params.rgrc[0].left - saved_left;
+        WM_NCCALCSIZE => unsafe {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let saved_top = params.rgrc[0].top;
+                let saved_left = params.rgrc[0].left;
+                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+                params.rgrc[0].top = saved_top;
+                if IsZoomed(hwnd).as_bool() {
+                    params.rgrc[0].top += params.rgrc[0].left - saved_left;
+                }
+                return res;
+            } else {
+                let r = &mut *(lparam.0 as *mut RECT);
+                let saved_top = r.top;
+                let saved_left = r.left;
+                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+                r.top = saved_top;
+                if IsZoomed(hwnd).as_bool() {
+                    r.top += r.left - saved_left;
+                }
+                return res;
             }
-            return res;
+        },
+        WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return LRESULT(0),
+        WM_NCACTIVATE => {
+            // Suppress DefWindowProc's Classic GDI titlebar repaint on focus gain/loss
+            // (triggered whenever Win10 SetWindowRgn disables DWM NC frame).
+            if unsafe { IsIconic(hwnd).as_bool() } {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if !ptr.is_null() {
+                unsafe { (*ptr).invalidate() };
+            }
+            return LRESULT(1);
+        }
+        WM_SETTEXT | WM_SETICON => unsafe {
+            // DefWindowProc synchronously invokes legacy DrawCaption on visible WS_CAPTION
+            // windows when title/icon changes; masking WS_VISIBLE suppresses the GDI paint
+            // while still updating the internal window title/icon for Taskbar & Alt+Tab.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let vis = WS_VISIBLE.0 as isize;
+            if (style & vis) != 0 {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !vis);
+                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+                if !ptr.is_null() {
+                    (*ptr).invalidate();
+                }
+                return res;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         },
         WM_GETMINMAXINFO => {
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
