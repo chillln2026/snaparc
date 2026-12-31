@@ -8,6 +8,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::HWND;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
         CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -334,6 +335,36 @@ mod imp {
             out
         }
     }
+
+    /// Query available free disk space (in bytes) for `path` (walking up to the deepest existing
+    /// ancestor or drive root so not-yet-created destination directories still report accurate space).
+    pub fn free_disk_space_bytes(path: &Path) -> Option<u64> {
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() || parent == probe {
+                break;
+            }
+            probe = parent.to_path_buf();
+        }
+        // Fallback to drive root (e.g. `C:\`) if path prefix exists
+        if !probe.exists() {
+            let s = path.to_string_lossy();
+            let bytes = s.as_bytes();
+            if bytes.len() >= 2 && bytes[1] == b':' {
+                probe = PathBuf::from(format!("{}:\\", bytes[0] as char));
+            }
+        }
+        let wide = to_wide(probe.as_os_str());
+        let mut avail: u64 = 0;
+        unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), None, None)
+                .ok()
+                .map(|_| avail)
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -400,6 +431,10 @@ mod imp {
         _owner_hwnd: Option<isize>,
     ) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    pub fn free_disk_space_bytes(_path: &Path) -> Option<u64> {
+        None
     }
 }
 

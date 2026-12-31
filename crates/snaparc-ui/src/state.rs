@@ -23,6 +23,7 @@ pub enum ActiveModal {
     None,
     Settings,
     Compress,
+    ExtractTo,
     About,
     ConfirmLeaveArchive(PathBuf),
     Password {
@@ -46,10 +47,7 @@ pub struct LocalEntry {
 /// Result returned from a dedicated STA Win32 file/folder picker thread.
 pub enum FileDialogResult {
     OpenArchive(Option<PathBuf>),
-    ExtractTo {
-        dest: Option<PathBuf>,
-        selected_only: bool,
-    },
+    ExtractBrowseDest(Option<PathBuf>),
     SaveCompress(Option<PathBuf>),
     AddCompressFiles(Vec<PathBuf>),
     AddCompressFolder(Option<PathBuf>),
@@ -131,6 +129,23 @@ impl Default for CompressModalState {
     }
 }
 
+/// State for the Extract-To (`解压文件`) dialog.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractModalState {
+    pub archive_path: PathBuf,
+    pub archive_stem: String,
+    pub archive_unpacked_bytes: u64,
+    pub selected_only: bool,
+    pub dest_path: String,
+    pub free_space_bytes: Option<u64>,
+    pub open_folder_after: bool,
+    pub smart_unwrap: bool,
+    pub move_to_trash: bool,
+    pub create_subfolder: bool,
+    pub auto_rename: bool,
+    pub run_in_background: bool,
+}
+
 /// Bridges `TaskCallbacks` from background engine threads into the Win32 UI thread.
 pub struct UiProgressBridge {
     pub tx: BgSender,
@@ -167,6 +182,7 @@ pub struct AppState {
     pub sidebar_scroll_y: f32,
     pub active_modal: ActiveModal,
     pub compress_state: CompressModalState,
+    pub extract_state: ExtractModalState,
     pub active_task: Option<ActiveTask>,
     pub toast: Option<(String, bool)>,
     pub file_dialog_open: bool,
@@ -209,6 +225,7 @@ impl AppState {
             sidebar_scroll_y: 0.0,
             active_modal: ActiveModal::None,
             compress_state: CompressModalState::default(),
+            extract_state: ExtractModalState::default(),
             active_task: None,
             toast: None,
             file_dialog_open: false,

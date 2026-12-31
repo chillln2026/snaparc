@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use snaparc_core::{
     AppConfig, ArchiveFormat, CancelToken, CompressRequest, ConflictPolicy, DoubleClickAction,
     EncodingOverride, ExtractRequest, OpenOptions, SmartExtractMode, SnapError, ThemeMode,
-    format_bytes,
+    format_bytes, strip_archive_stem,
 };
 use snaparc_engine::{ArchiveEngine, quick_extract_default_dest};
 use snaparc_win::{fs_shell, shell_menu, theme_dwm};
@@ -81,6 +81,8 @@ const TIMER_TOAST: usize = 201;
 
 const ID_SEARCH_EDIT: isize = 1001;
 const ID_MODAL_PW_EDIT: isize = 1002;
+const ID_MODAL_EXTRACT_EDIT: isize = 1003;
+const EM_SETSEL: u32 = 0x00B1;
 
 const MIN_WIDTH_DIP: f32 = 760.0;
 const MIN_HEIGHT_DIP: f32 = 500.0;
@@ -110,6 +112,8 @@ const CMD_CTX_SELECT_ALL: u32 = 405;
 const CMD_CTX_COMPRESS_SEL: u32 = 406;
 const CMD_CTX_REVEAL: u32 = 407;
 
+const CMD_EXT_QUICK_BASE: u32 = 500;
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
@@ -137,16 +141,19 @@ struct MainWindowCtx {
     // Native Win32 Edit child controls & themed GDI resources
     search_edit: HWND,
     modal_pw_edit: HWND,
+    modal_extract_edit: HWND,
     edit_font: HFONT,
     edit_bg_brush: HBRUSH,
     edit_dark_cached: bool,
     edit_cue_archive: bool,
     suppress_search_change: bool,
+    suppress_extract_change: bool,
     last_title: String,
     last_zoomed: bool,
     search_focused: bool,
     last_search_rect: Option<RECT>,
     last_pw_rect: Option<RECT>,
+    last_extract_rect: Option<RECT>,
 }
 
 impl MainWindowCtx {
@@ -188,6 +195,7 @@ impl MainWindowCtx {
                 theme_dwm::apply_dark_mode_attribute(self.hwnd.0 as isize, dark);
                 let _ = InvalidateRect(Some(self.search_edit), None, true);
                 let _ = InvalidateRect(Some(self.modal_pw_edit), None, true);
+                let _ = InvalidateRect(Some(self.modal_extract_edit), None, true);
             }
         }
     }
@@ -224,6 +232,12 @@ impl MainWindowCtx {
                 );
                 SendMessageW(
                     self.modal_pw_edit,
+                    WM_SETFONT,
+                    Some(WPARAM(self.edit_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+                SendMessageW(
+                    self.modal_extract_edit,
                     WM_SETFONT,
                     Some(WPARAM(self.edit_font.0 as usize)),
                     Some(LPARAM(1)),
@@ -339,6 +353,61 @@ impl MainWindowCtx {
                 }
             }
         }
+
+        // Modal extract destination path edit (shown for ExtractTo modal)
+        let want_ext = if self.state.active_task.is_none() {
+            self.layout.modal_extract_edit_rect.map(|r| RECT {
+                left: (r.left * scale).round() as i32,
+                top: (r.top * scale).round() as i32,
+                right: (r.right * scale).round() as i32,
+                bottom: (r.bottom * scale).round() as i32,
+            })
+        } else {
+            None
+        };
+
+        if want_ext != self.last_extract_rect {
+            let was_hidden = self.last_extract_rect.is_none();
+            self.last_extract_rect = want_ext;
+            unsafe {
+                if let Some(rc) = want_ext {
+                    let _ = SetWindowPos(
+                        self.modal_extract_edit,
+                        None,
+                        rc.left,
+                        rc.top,
+                        (rc.right - rc.left).max(10),
+                        (rc.bottom - rc.top).max(14),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    if !IsWindowVisible(self.modal_extract_edit).as_bool() {
+                        let _ = ShowWindow(self.modal_extract_edit, SW_SHOW);
+                    }
+                    if was_hidden {
+                        self.set_extract_edit_text(&self.state.extract_state.dest_path.clone());
+                        let _ = SetFocus(Some(self.modal_extract_edit));
+                        SendMessageW(
+                            self.modal_extract_edit,
+                            EM_SETSEL,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(-1)),
+                        );
+                    }
+                } else if IsWindowVisible(self.modal_extract_edit).as_bool() {
+                    let _ = ShowWindow(self.modal_extract_edit, SW_HIDE);
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+            }
+        }
+    }
+
+    fn set_extract_edit_text(&mut self, text: &str) {
+        self.suppress_extract_change = true;
+        let w = to_wide_null(text);
+        unsafe {
+            let _ = SetWindowTextW(self.modal_extract_edit, PCWSTR(w.as_ptr()));
+        }
+        self.suppress_extract_change = false;
     }
 
     fn clear_search_input(&mut self) {
@@ -552,9 +621,47 @@ impl MainWindowCtx {
     }
 
     fn start_extract_to_picker(&mut self, selected_only: bool) {
-        if (self.state.archive.is_none() && self.state.selected_local_archive().is_none())
-            || self.state.file_dialog_open
-        {
+        let (archive_path, unpacked_bytes) = if let Some(ref arc) = self.state.archive {
+            (arc.path.clone(), arc.tree.total_unpacked_bytes())
+        } else if let Some(local_arc) = self.state.selected_local_archive() {
+            (local_arc, 0)
+        } else {
+            return;
+        };
+
+        let parent = quick_extract_default_dest(&archive_path);
+        let stem = strip_archive_stem(&archive_path);
+        let create_subfolder = !selected_only;
+        let default_dest = if create_subfolder {
+            parent.join(&stem)
+        } else {
+            parent
+        };
+        let dest_str = default_dest.to_string_lossy().into_owned();
+        let free = fs_shell::free_disk_space_bytes(&default_dest);
+
+        let qe = &self.state.config.quick_extract;
+        self.state.extract_state = crate::state::ExtractModalState {
+            archive_path,
+            archive_stem: stem,
+            archive_unpacked_bytes: unpacked_bytes,
+            selected_only,
+            dest_path: dest_str,
+            free_space_bytes: free,
+            open_folder_after: qe.open_folder_after,
+            smart_unwrap: qe.smart_mode == SmartExtractMode::Smart,
+            move_to_trash: !selected_only && qe.move_archive_to_trash,
+            create_subfolder,
+            auto_rename: qe.conflict_policy == ConflictPolicy::AutoRename,
+            run_in_background: false,
+        };
+        self.state.active_modal = ActiveModal::ExtractTo;
+        self.last_extract_rect = None;
+        self.invalidate();
+    }
+
+    fn prompt_browse_extract_dest(&mut self) {
+        if self.state.file_dialog_open {
             return;
         }
         self.state.file_dialog_open = true;
@@ -562,11 +669,138 @@ impl MainWindowCtx {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let dest = fs_shell::pick_folder_dialog_with_owner("选择解压目标文件夹", owner);
-            tx.send(BgMessage::DialogClosed(FileDialogResult::ExtractTo {
-                dest,
-                selected_only,
-            }));
+            tx.send(BgMessage::DialogClosed(
+                FileDialogResult::ExtractBrowseDest(dest),
+            ));
         });
+    }
+
+    fn update_extract_dest_path(&mut self, new_path: PathBuf) {
+        let s = new_path.to_string_lossy().into_owned();
+        self.state.extract_state.free_space_bytes = fs_shell::free_disk_space_bytes(&new_path);
+        self.state.extract_state.dest_path = s.clone();
+        self.set_extract_edit_text(&s);
+        self.invalidate();
+    }
+
+    fn open_extract_quick_path_menu(&mut self) {
+        let parent = quick_extract_default_dest(&self.state.extract_state.archive_path);
+        let stem = self.state.extract_state.archive_stem.clone();
+        let sub_flag = self.state.extract_state.create_subfolder;
+        let mut candidates: Vec<(String, PathBuf)> = vec![
+            (format!("压缩包目录\\{stem}"), parent.join(&stem)),
+            ("压缩包所在目录".to_string(), parent),
+        ];
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let base = PathBuf::from(profile);
+            for (lbl, sub) in [
+                ("桌面", "Desktop"),
+                ("下载", "Downloads"),
+                ("文档", "Documents"),
+            ] {
+                let dir = base.join(sub);
+                if dir.is_dir() {
+                    let target = if sub_flag { dir.join(&stem) } else { dir };
+                    candidates.push((format!("{lbl} ({})", target.display()), target));
+                }
+            }
+        }
+        let cmd = self.show_popup_menu_at(HitTarget::ExtPathDropdown, |m| {
+            for (i, (lbl, _)) in candidates.iter().enumerate() {
+                menu_add(m, CMD_EXT_QUICK_BASE + i as u32, lbl, true, false);
+            }
+        });
+        if cmd >= CMD_EXT_QUICK_BASE {
+            let ix = (cmd - CMD_EXT_QUICK_BASE) as usize;
+            if let Some((_, p)) = candidates.get(ix) {
+                self.update_extract_dest_path(p.clone());
+            }
+        }
+    }
+
+    fn confirm_extract_modal(&mut self) {
+        let typed = Self::read_edit_text(self.modal_extract_edit)
+            .trim()
+            .to_string();
+        let dest_str = if typed.is_empty() {
+            self.state.extract_state.dest_path.trim().to_string()
+        } else {
+            typed
+        };
+        if dest_str.is_empty() {
+            self.show_toast("请输入有效的解压目标路径".to_string(), true);
+            return;
+        }
+        let dest = PathBuf::from(&dest_str);
+        let es = self.state.extract_state.clone();
+        self.state.active_modal = ActiveModal::None;
+
+        let conflict = if es.auto_rename {
+            ConflictPolicy::AutoRename
+        } else {
+            ConflictPolicy::Overwrite
+        };
+
+        if let Some(ref arc) = self.state.archive
+            && arc.path == es.archive_path
+        {
+            let selected_indices = if es.selected_only && !self.state.selected_nodes.is_empty() {
+                let ids: Vec<u32> = self.state.selected_nodes.iter().copied().collect();
+                Some(arc.tree.collect_archive_indices(&ids))
+            } else {
+                None
+            };
+            let mut strip_prefix = if selected_indices.is_some() && self.state.current_dir != 0 {
+                Some(arc.tree.full_path(self.state.current_dir))
+            } else {
+                None
+            };
+            let mode = if selected_indices.is_some() {
+                SmartExtractMode::Direct
+            } else if es.create_subfolder {
+                if es.smart_unwrap
+                    && let Some(top_dir) = arc.tree.top_level_summary().single_top_dir
+                {
+                    strip_prefix = Some(top_dir);
+                }
+                SmartExtractMode::Direct
+            } else if es.smart_unwrap {
+                SmartExtractMode::Smart
+            } else {
+                SmartExtractMode::Direct
+            };
+            self.start_extract_job(
+                es.archive_path,
+                dest,
+                mode,
+                conflict,
+                selected_indices,
+                strip_prefix,
+                es.open_folder_after,
+                !es.selected_only && es.move_to_trash,
+                es.run_in_background,
+            );
+        } else {
+            let mode = if es.create_subfolder {
+                SmartExtractMode::Direct
+            } else if es.smart_unwrap {
+                SmartExtractMode::Smart
+            } else {
+                SmartExtractMode::Direct
+            };
+            self.start_extract_job(
+                es.archive_path,
+                dest,
+                mode,
+                conflict,
+                None,
+                None,
+                es.open_folder_after,
+                es.move_to_trash,
+                es.run_in_background,
+            );
+        }
+        self.invalidate();
     }
 
     fn start_quick_extract_current(&mut self) {
@@ -582,52 +816,13 @@ impl MainWindowCtx {
             path,
             dest,
             self.state.config.quick_extract.smart_mode,
+            self.state.config.quick_extract.conflict_policy,
             None,
             None,
             self.state.config.quick_extract.open_folder_after,
             self.state.config.quick_extract.move_archive_to_trash,
+            false,
         );
-    }
-
-    fn start_extract_to_dest(&mut self, dest: PathBuf, selected_only: bool) {
-        if let Some(ref arc) = self.state.archive {
-            let path = arc.path.clone();
-            let selected_indices = if selected_only && !self.state.selected_nodes.is_empty() {
-                let ids: Vec<u32> = self.state.selected_nodes.iter().copied().collect();
-                Some(arc.tree.collect_archive_indices(&ids))
-            } else {
-                None
-            };
-            let strip_prefix = if selected_indices.is_some() && self.state.current_dir != 0 {
-                Some(arc.tree.full_path(self.state.current_dir))
-            } else {
-                None
-            };
-            let mode = if selected_indices.is_some() {
-                SmartExtractMode::Direct
-            } else {
-                self.state.config.quick_extract.smart_mode
-            };
-            self.start_extract_job(
-                path,
-                dest,
-                mode,
-                selected_indices,
-                strip_prefix,
-                self.state.config.quick_extract.open_folder_after,
-                false,
-            );
-        } else if let Some(local_arc) = self.state.selected_local_archive() {
-            self.start_extract_job(
-                local_arc,
-                dest,
-                self.state.config.quick_extract.smart_mode,
-                None,
-                None,
-                self.state.config.quick_extract.open_folder_after,
-                false,
-            );
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,10 +831,12 @@ impl MainWindowCtx {
         path: PathBuf,
         dest: PathBuf,
         smart_mode: SmartExtractMode,
+        conflict_policy: ConflictPolicy,
         selected_indices: Option<Vec<u32>>,
         strip_prefix: Option<String>,
         open_folder: bool,
         move_to_trash: bool,
+        _run_in_background: bool,
     ) {
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
@@ -647,7 +844,7 @@ impl MainWindowCtx {
         let req = ExtractRequest {
             destination: dest,
             smart_mode,
-            conflict_policy: self.state.config.quick_extract.conflict_policy,
+            conflict_policy,
             password: self.state.archive_password.clone(),
             encoding: self.state.encoding_override,
             selected_indices,
@@ -1128,11 +1325,15 @@ impl MainWindowCtx {
                         FileDialogResult::OpenArchive(Some(path)) => {
                             self.open_archive_path(path, None);
                         }
-                        FileDialogResult::ExtractTo {
-                            dest: Some(dest),
-                            selected_only,
-                        } => {
-                            self.start_extract_to_dest(dest, selected_only);
+                        FileDialogResult::ExtractBrowseDest(Some(dest)) => {
+                            let target = if self.state.extract_state.create_subfolder
+                                && !self.state.extract_state.archive_stem.is_empty()
+                            {
+                                dest.join(&self.state.extract_state.archive_stem)
+                            } else {
+                                dest
+                            };
+                            self.update_extract_dest_path(target);
                         }
                         FileDialogResult::SaveCompress(Some(output_path)) => {
                             self.start_compress_to_path(output_path);
@@ -1673,6 +1874,78 @@ impl MainWindowCtx {
                 self.invalidate();
             }
             HitTarget::CmpStart => self.start_compress_from_modal(),
+            HitTarget::ExtPathDropdown => self.open_extract_quick_path_menu(),
+            HitTarget::ExtBrowseFolder => self.prompt_browse_extract_dest(),
+            HitTarget::ExtToggleOpenAfter => {
+                self.state.extract_state.open_folder_after =
+                    !self.state.extract_state.open_folder_after;
+                self.invalidate();
+            }
+            HitTarget::ExtToggleSmartUnwrap => {
+                self.state.extract_state.smart_unwrap = !self.state.extract_state.smart_unwrap;
+                self.invalidate();
+            }
+            HitTarget::ExtToggleMoveTrash => {
+                if !self.state.extract_state.selected_only {
+                    self.state.extract_state.move_to_trash =
+                        !self.state.extract_state.move_to_trash;
+                    self.invalidate();
+                }
+            }
+            HitTarget::ExtToggleSubfolder => {
+                let next = !self.state.extract_state.create_subfolder;
+                self.state.extract_state.create_subfolder = next;
+                let cur = PathBuf::from(self.state.extract_state.dest_path.trim());
+                let stem = self.state.extract_state.archive_stem.clone();
+                if !stem.is_empty() {
+                    let updated = if next {
+                        if cur.file_name().and_then(|s| s.to_str()) == Some(stem.as_str()) {
+                            cur
+                        } else {
+                            cur.join(&stem)
+                        }
+                    } else if cur.file_name().and_then(|s| s.to_str()) == Some(stem.as_str())
+                        && let Some(p) = cur.parent()
+                        && !p.as_os_str().is_empty()
+                    {
+                        p.to_path_buf()
+                    } else {
+                        cur
+                    };
+                    self.update_extract_dest_path(updated);
+                } else {
+                    self.invalidate();
+                }
+            }
+            HitTarget::ExtToggleAutoRename => {
+                self.state.extract_state.auto_rename = !self.state.extract_state.auto_rename;
+                self.invalidate();
+            }
+            HitTarget::ExtToggleBackground => {
+                self.state.extract_state.run_in_background =
+                    !self.state.extract_state.run_in_background;
+                self.invalidate();
+            }
+            HitTarget::ExtSaveDefaults => {
+                let es = &self.state.extract_state;
+                self.state.config.quick_extract.open_folder_after = es.open_folder_after;
+                self.state.config.quick_extract.smart_mode = if es.smart_unwrap {
+                    SmartExtractMode::Smart
+                } else {
+                    SmartExtractMode::Direct
+                };
+                self.state.config.quick_extract.conflict_policy = if es.auto_rename {
+                    ConflictPolicy::AutoRename
+                } else {
+                    ConflictPolicy::Overwrite
+                };
+                if !es.selected_only {
+                    self.state.config.quick_extract.move_archive_to_trash = es.move_to_trash;
+                }
+                self.state.persist_config();
+                self.show_toast("已保存默认解压设置".to_string(), false);
+            }
+            HitTarget::ExtStart => self.confirm_extract_modal(),
             HitTarget::PwSubmit => self.submit_password_modal(),
             HitTarget::TaskCancel => {
                 if let Some(ref task) = self.state.active_task {
@@ -1737,6 +2010,7 @@ impl MainWindowCtx {
                 match self.state.active_modal {
                     ActiveModal::ConfirmLeaveArchive(_) => self.confirm_leave_archive(),
                     ActiveModal::Password { .. } => self.submit_password_modal(),
+                    ActiveModal::ExtractTo => self.confirm_extract_modal(),
                     _ => {}
                 }
             }
@@ -2176,6 +2450,7 @@ unsafe extern "system" fn main_wnd_proc(
                 theme_dwm::apply_window_rounded_corners(hwnd.0 as isize, 8);
                 ctx.last_search_rect = None;
                 ctx.last_pw_rect = None;
+                ctx.last_extract_rect = None;
                 ctx.invalidate();
             }
             return LRESULT(0);
@@ -2361,6 +2636,15 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         ctx.invalidate();
                     }
+                } else if ctrl_id == ID_MODAL_EXTRACT_EDIT
+                    && notify_code == EN_CHANGE
+                    && !ctx.suppress_extract_change
+                {
+                    let typed = MainWindowCtx::read_edit_text(ctx.modal_extract_edit);
+                    ctx.state.extract_state.free_space_bytes =
+                        fs_shell::free_disk_space_bytes(Path::new(typed.trim()));
+                    ctx.state.extract_state.dest_path = typed;
+                    ctx.invalidate();
                 }
             }
             return LRESULT(0);
@@ -2567,7 +2851,23 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
         )
         .unwrap_or_default();
 
-        // Subclass modal password EDIT for Enter/Esc handling
+        let modal_extract_edit = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            100,
+            20,
+            Some(hwnd),
+            Some(HMENU(ID_MODAL_EXTRACT_EDIT as *mut c_void)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        // Subclass modal EDIT controls for Enter/Esc handling
         if !modal_pw_edit.is_invalid() {
             let orig = SetWindowLongPtrW(
                 modal_pw_edit,
@@ -2575,6 +2875,14 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
                 pw_edit_subclass_proc as *const () as isize,
             );
             SetWindowLongPtrW(modal_pw_edit, GWLP_USERDATA, orig);
+        }
+        if !modal_extract_edit.is_invalid() {
+            let orig = SetWindowLongPtrW(
+                modal_extract_edit,
+                GWLP_WNDPROC,
+                pw_edit_subclass_proc as *const () as isize,
+            );
+            SetWindowLongPtrW(modal_extract_edit, GWLP_USERDATA, orig);
         }
 
         let cue = to_wide_null("搜索包内文件");
@@ -2615,16 +2923,19 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
             taskbar,
             search_edit,
             modal_pw_edit,
+            modal_extract_edit,
             edit_font: HFONT::default(),
             edit_bg_brush,
             edit_dark_cached: dark,
             edit_cue_archive: true,
             suppress_search_change: false,
+            suppress_extract_change: false,
             last_title: "SnapArc".to_string(),
             last_zoomed: false,
             search_focused: false,
             last_search_rect: None,
             last_pw_rect: None,
+            last_extract_rect: None,
         });
         ctx.update_edit_font();
 

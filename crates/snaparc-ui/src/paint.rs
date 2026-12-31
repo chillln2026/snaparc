@@ -135,6 +135,17 @@ pub enum HitTarget {
     CmpLevel(CompressionLevel),
     CmpTogglePw,
     CmpStart,
+    // Extract-To modal controls
+    ExtPathDropdown,
+    ExtBrowseFolder,
+    ExtToggleOpenAfter,
+    ExtToggleSmartUnwrap,
+    ExtToggleMoveTrash,
+    ExtToggleSubfolder,
+    ExtToggleAutoRename,
+    ExtToggleBackground,
+    ExtSaveDefaults,
+    ExtStart,
     // Password modal
     PwSubmit,
     // Progress overlay
@@ -148,6 +159,7 @@ pub struct UiLayout {
     pub height: f32,
     pub search_edit_rect: Option<D2D_RECT_F>,
     pub modal_pw_edit_rect: Option<D2D_RECT_F>,
+    pub modal_extract_edit_rect: Option<D2D_RECT_F>,
     pub list_body_rect: D2D_RECT_F,
     pub sidebar_body_rect: D2D_RECT_F,
     pub list_content_h: f32,
@@ -163,6 +175,7 @@ impl UiLayout {
         self.height = h;
         self.search_edit_rect = None;
         self.modal_pw_edit_rect = None;
+        self.modal_extract_edit_rect = None;
         self.list_body_rect = D2D_RECT_F::default();
         self.sidebar_body_rect = D2D_RECT_F::default();
         self.list_content_h = 0.0;
@@ -2008,6 +2021,7 @@ impl D2dRenderer {
             ActiveModal::None => {}
             ActiveModal::Settings => self.draw_settings_modal(rt, pal, state, hover, w, h, layout),
             ActiveModal::Compress => self.draw_compress_modal(rt, pal, state, hover, w, h, layout),
+            ActiveModal::ExtractTo => self.draw_extract_modal(rt, pal, state, hover, w, h, layout),
             ActiveModal::About => self.draw_about_modal(rt, pal, hover, w, h, layout),
             ActiveModal::ConfirmLeaveArchive(_) => {
                 self.draw_leave_archive_modal(rt, pal, hover, w, h, layout);
@@ -2024,6 +2038,407 @@ impl D2dRenderer {
                 self.draw_password_modal(rt, pal, name, *retry, hover, w, h, layout);
             }
         }
+    }
+
+    /// Extract-To modal (`解压文件 - SnapArc`): editable destination path, live disk free space,
+    /// quick path dropdown, folder picker, 2-column option checkboxes, save defaults, and extract.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_extract_modal(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        pal: &Palette,
+        state: &AppState,
+        hover: Option<HitTarget>,
+        w: f32,
+        h: f32,
+        layout: &mut UiLayout,
+    ) {
+        let es = &state.extract_state;
+        let card = center_rect(w, h, 496.0, 316.0);
+        layout.push(card, HitTarget::ModalCard);
+        draw_modal_card(rt, card, pal);
+
+        // Sky-blue rounded top header bar cleanly clipped inside the modal card's 12px top radius
+        let hdr_h = 38.0;
+        let hdr_r = rect(
+            card.left + 0.5,
+            card.top + 0.5,
+            card.right - 0.5,
+            card.top + hdr_h,
+        );
+        unsafe {
+            rt.PushAxisAlignedClip(
+                &hdr_r,
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+        fill_vgradient_rrect(
+            rt,
+            rect(
+                card.left + 0.5,
+                card.top + 0.5,
+                card.right - 0.5,
+                card.top + hdr_h + 14.0,
+            ),
+            11.5,
+            pal.header_top,
+            pal.header_bottom,
+        );
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+        draw_hline(
+            rt,
+            card.left + 0.5,
+            card.right - 0.5,
+            card.top + hdr_h,
+            pal.card_border,
+        );
+        stroke_rrect(rt, card, 12.0, pal.card_border, 1.0);
+
+        self.draw_logo(
+            rt,
+            rect(
+                card.left + 14.0,
+                card.top + 10.0,
+                card.left + 32.0,
+                card.top + 28.0,
+            ),
+            pal,
+        );
+        let modal_title = if es.selected_only {
+            "解压选中项 - SnapArc"
+        } else {
+            "解压文件 - SnapArc"
+        };
+        draw_text(
+            rt,
+            &self.fmt_sm_bold,
+            modal_title,
+            rect(
+                card.left + 38.0,
+                card.top,
+                card.right - 44.0,
+                card.top + hdr_h,
+            ),
+            pal.header_text,
+        );
+
+        let close_r = rect(
+            card.right - 34.0,
+            card.top + 6.0,
+            card.right - 8.0,
+            card.top + 32.0,
+        );
+        layout.push(close_r, HitTarget::ModalClose);
+        if hover == Some(HitTarget::ModalClose) {
+            fill_rrect(rt, close_r, 5.0, pal.header_hover);
+        }
+        let ccx = (close_r.left + close_r.right) * 0.5;
+        let ccy = (close_r.top + close_r.bottom) * 0.5;
+        self.draw_styled_line(
+            rt,
+            ccx - 4.5,
+            ccy - 4.5,
+            ccx + 4.5,
+            ccy + 4.5,
+            pal.header_text,
+            1.25,
+        );
+        self.draw_styled_line(
+            rt,
+            ccx + 4.5,
+            ccy - 4.5,
+            ccx - 4.5,
+            ccy + 4.5,
+            pal.header_text,
+            1.25,
+        );
+
+        // Label: destination path
+        let pad_x = card.left + 20.0;
+        let right_x = card.right - 20.0;
+        draw_text(
+            rt,
+            &self.fmt_xs,
+            "目标路径（如果不存在将被创建）：",
+            rect(pad_x, card.top + 48.0, right_x, card.top + 68.0),
+            pal.row_text,
+        );
+
+        // Combined path input box: [ Editable Path EDIT | 剩余: 22.6 GB | ⌄ | 📁 ]
+        let box_r = rect(pad_x, card.top + 72.0, right_x, card.top + 106.0);
+        fill_rrect(rt, box_r, 5.0, pal.addr_bg);
+        stroke_rrect(rt, box_r, 5.0, pal.accent, 1.2);
+
+        let browse_r = rect(
+            box_r.right - 32.0,
+            box_r.top + 3.0,
+            box_r.right - 4.0,
+            box_r.bottom - 3.0,
+        );
+        layout.push(browse_r, HitTarget::ExtBrowseFolder);
+        if hover == Some(HitTarget::ExtBrowseFolder) {
+            fill_rrect(rt, browse_r, 4.0, pal.row_hover);
+        }
+        self.draw_mini_folder_outline(rt, browse_r, pal.accent);
+
+        let drop_r = rect(
+            browse_r.left - 24.0,
+            box_r.top + 3.0,
+            browse_r.left - 2.0,
+            box_r.bottom - 3.0,
+        );
+        layout.push(drop_r, HitTarget::ExtPathDropdown);
+        if hover == Some(HitTarget::ExtPathDropdown) {
+            fill_rrect(rt, drop_r, 4.0, pal.row_hover);
+        }
+        self.draw_chevron(
+            rt,
+            (drop_r.left + drop_r.right) * 0.5,
+            (drop_r.top + drop_r.bottom) * 0.5,
+            false,
+            pal.accent,
+        );
+
+        // Live disk free space indicator
+        let space_right = drop_r.left - 2.0;
+        let space_left = if let Some(avail) = es.free_space_bytes {
+            let txt = format!("剩余: {}", format_bytes(avail));
+            let sw = (estimate_text_w(&txt) + 12.0).clamp(74.0, 118.0);
+            let sl = (space_right - sw).max(box_r.left + 120.0);
+            let low_space = es.archive_unpacked_bytes > 0 && avail < es.archive_unpacked_bytes;
+            let col = if low_space {
+                pal.danger
+            } else if pal.dark {
+                rgba(0xF59E0B, 1.0)
+            } else {
+                rgba(0xD97706, 1.0)
+            };
+            draw_text(
+                rt,
+                &self.fmt_xs_right,
+                &txt,
+                rect(sl, box_r.top, space_right - 4.0, box_r.bottom),
+                col,
+            );
+            sl - 6.0
+        } else {
+            space_right - 6.0
+        };
+
+        layout.modal_extract_edit_rect = Some(rect(
+            box_r.left + 8.0,
+            box_r.top + 8.0,
+            space_left.max(box_r.left + 80.0),
+            box_r.bottom - 6.0,
+        ));
+
+        // 2-column × 3-row crisp checkbox grid
+        let col1_x = pad_x;
+        let col2_x = card.left + 258.0;
+        let col_w = 216.0;
+        let row_y0 = card.top + 124.0;
+        let row_step = 34.0;
+
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(col1_x, row_y0, col1_x + col_w, row_y0 + 26.0),
+            "解压完成打开目标文件夹",
+            es.open_folder_after,
+            true,
+            HitTarget::ExtToggleOpenAfter,
+            hover,
+            layout,
+        );
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(
+                col1_x,
+                row_y0 + row_step,
+                col1_x + col_w,
+                row_y0 + row_step + 26.0,
+            ),
+            "智能消除多余的文件夹",
+            es.smart_unwrap,
+            true,
+            HitTarget::ExtToggleSmartUnwrap,
+            hover,
+            layout,
+        );
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(
+                col1_x,
+                row_y0 + row_step * 2.0,
+                col1_x + col_w,
+                row_y0 + row_step * 2.0 + 26.0,
+            ),
+            "解压后原包移入回收站",
+            es.move_to_trash && !es.selected_only,
+            !es.selected_only,
+            HitTarget::ExtToggleMoveTrash,
+            hover,
+            layout,
+        );
+
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(col2_x, row_y0, col2_x + col_w, row_y0 + 26.0),
+            "创建同名独立文件夹",
+            es.create_subfolder,
+            true,
+            HitTarget::ExtToggleSubfolder,
+            hover,
+            layout,
+        );
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(
+                col2_x,
+                row_y0 + row_step,
+                col2_x + col_w,
+                row_y0 + row_step + 26.0,
+            ),
+            "同名文件自动重命名",
+            es.auto_rename,
+            true,
+            HitTarget::ExtToggleAutoRename,
+            hover,
+            layout,
+        );
+        self.draw_checkbox(
+            rt,
+            pal,
+            rect(
+                col2_x,
+                row_y0 + row_step * 2.0,
+                col2_x + col_w,
+                row_y0 + row_step * 2.0 + 26.0,
+            ),
+            "后台解压（最小化到任务栏）",
+            es.run_in_background,
+            true,
+            HitTarget::ExtToggleBackground,
+            hover,
+            layout,
+        );
+
+        // Subtle footer divider + 「保存设置」 & 「立即解压」 buttons
+        let foot_y = card.bottom - 56.0;
+        draw_hline(
+            rt,
+            card.left + 20.0,
+            card.right - 20.0,
+            foot_y,
+            pal.card_border,
+        );
+
+        self.draw_btn_outline(
+            rt,
+            pal,
+            rect(pad_x, card.bottom - 44.0, pad_x + 92.0, card.bottom - 14.0),
+            "保存设置",
+            HitTarget::ExtSaveDefaults,
+            hover,
+            layout,
+        );
+        self.draw_btn_primary(
+            rt,
+            pal,
+            rect(
+                right_x - 106.0,
+                card.bottom - 44.0,
+                right_x,
+                card.bottom - 14.0,
+            ),
+            "立即解压",
+            HitTarget::ExtStart,
+            hover,
+            layout,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_checkbox(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        pal: &Palette,
+        r: D2D_RECT_F,
+        label: &str,
+        checked: bool,
+        enabled: bool,
+        target: HitTarget,
+        hover: Option<HitTarget>,
+        layout: &mut UiLayout,
+    ) {
+        if enabled {
+            layout.push(r, target);
+        }
+        let is_hov = enabled && hover == Some(target);
+        let cy = (r.top + r.bottom) * 0.5;
+        let bx = rect(r.left, cy - 8.0, r.left + 16.0, cy + 8.0);
+
+        if checked {
+            let fill = if !enabled {
+                pal.toolbar_icon_disabled
+            } else if is_hov {
+                pal.accent_hover
+            } else {
+                pal.accent
+            };
+            fill_rrect(rt, bx, 3.5, fill);
+            // Crisp white checkmark
+            self.draw_styled_line(
+                rt,
+                bx.left + 3.6,
+                cy + 0.2,
+                bx.left + 6.6,
+                cy + 3.4,
+                pal.white,
+                1.7,
+            );
+            self.draw_styled_line(
+                rt,
+                bx.left + 6.6,
+                cy + 3.4,
+                bx.right - 3.3,
+                cy - 3.4,
+                pal.white,
+                1.7,
+            );
+        } else {
+            let bg = if is_hov {
+                pal.btn_outline_hover
+            } else {
+                pal.btn_outline_bg
+            };
+            let bd = if is_hov {
+                pal.accent
+            } else {
+                pal.btn_outline_border
+            };
+            fill_rrect(rt, bx, 3.5, bg);
+            stroke_rrect(rt, bx, 3.5, bd, 1.1);
+        }
+
+        let fg = if !enabled {
+            pal.row_muted
+        } else {
+            pal.row_text
+        };
+        draw_text(
+            rt,
+            &self.fmt_xs,
+            label,
+            rect(bx.right + 8.0, r.top, r.right, r.bottom),
+            fg,
+        );
     }
 
     /// Confirmation dialog when going up from archive root:
