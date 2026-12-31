@@ -5,7 +5,7 @@ use crate::state::{
 };
 use crossbeam_channel::Receiver;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, TitleBar,
+    ActiveTheme, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -40,6 +40,7 @@ pub struct SnapArcView {
     pub(crate) search_input: Entity<InputState>,
     pub(crate) password_input: Entity<InputState>,
     pub(crate) compress_pw_input: Entity<InputState>,
+    pub(crate) focus_handle: FocusHandle,
     pub(crate) search_query: String,
     pub(crate) list_scroll: UniformListScrollHandle,
     pub(crate) sidebar_scroll: UniformListScrollHandle,
@@ -103,6 +104,8 @@ impl SnapArcView {
 
         let mut expanded_dirs = HashSet::new();
         expanded_dirs.insert(0);
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
 
         let mut view = Self {
             config,
@@ -119,6 +122,7 @@ impl SnapArcView {
             search_input,
             password_input,
             compress_pw_input,
+            focus_handle,
             search_query: String::new(),
             list_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: UniformListScrollHandle::new(),
@@ -891,10 +895,13 @@ impl SnapArcView {
         cx.notify();
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let dark = self.effective_dark_mode(cx);
         let acrylic = self.config.appearance.material == SurfaceMaterial::Acrylic;
+        let is_maximized = window.is_maximized();
+        let caption_hover = theme.secondary_hover;
+        let close_hover_bg = rgb(0xE81123);
 
         let (archive_title, format_badge, enc_badge) = match &self.archive {
             Some(arc) => (
@@ -909,133 +916,213 @@ impl SnapArcView {
             None => ("SnapArc".to_string(), None, None),
         };
 
-        TitleBar::new().child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .pr_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
+        // Keep `WindowControlArea::Drag` strictly on non-interactive title/spacer regions
+        // so Windows `WM_NCHITTEST` returns `HTCLIENT` for interactive buttons instead of
+        // `HTCAPTION` (which swallows mouse-up inside the OS move loop).
+        h_flex()
+            .id("custom-titlebar")
+            .h(px(34.))
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.title_bar_border)
+            .child(
+                h_flex()
+                    .id("titlebar-drag-left")
+                    .h_full()
+                    .pl_3()
+                    .pr_2()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(theme.primary)
+                            .text_color(gpui::white())
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .flex_shrink_0()
+                            .child("SA"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(archive_title),
+                    )
+                    .when_some(format_badge, |el, fmt| {
+                        el.child(
                             div()
                                 .px_2()
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(theme.primary)
-                                .text_color(gpui::white())
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(theme.secondary)
+                                .text_color(theme.muted_foreground)
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .child("SA"),
+                                .flex_shrink_0()
+                                .child(fmt),
                         )
+                    }),
+            )
+            .when_some(enc_badge, |el, enc| {
+                let cur_enc = self.encoding_override;
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(archive_title),
-                        )
-                        .when_some(format_badge, |el, fmt| {
-                            el.child(
-                                div()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(theme.secondary)
-                                    .text_color(theme.muted_foreground)
-                                    .text_xs()
-                                    .child(fmt),
-                            )
-                        })
-                        .when_some(enc_badge, |el, enc| {
-                            let cur_enc = self.encoding_override;
-                            el.child(
-                                Button::new("cycle-encoding")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(format!("编码: {enc} ({})", encoding_label(cur_enc)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.encoding_override =
-                                            next_encoding_override(this.encoding_override);
-                                        if let Some(ref arc) = this.archive {
-                                            let path = arc.path.clone();
-                                            let pw = this.archive_password.clone();
-                                            this.open_archive_path(path, pw, cx);
-                                        }
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Button::new("toggle-material")
+                            Button::new("cycle-encoding")
                                 .ghost()
                                 .xsmall()
-                                .icon(IconName::Palette)
-                                .label(if acrylic { "亚克力" } else { "纯色" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.config.appearance.material =
-                                        match this.config.appearance.material {
-                                            SurfaceMaterial::Acrylic => SurfaceMaterial::Solid,
-                                            SurfaceMaterial::Solid => SurfaceMaterial::Acrylic,
-                                        };
-                                    this.apply_material(window);
-                                    this.persist_config();
-                                    if this.config.appearance.material == SurfaceMaterial::Acrylic
-                                        && !theme_dwm::supports_hardware_backdrop()
-                                    {
-                                        this.toast = Some((
-                                            "Windows 10 上为避免拖动卡顿已自动保持原生纯色渲染"
-                                                .to_string(),
-                                            false,
-                                        ));
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("toggle-theme")
-                                .ghost()
-                                .xsmall()
-                                .icon(if dark { IconName::Sun } else { IconName::Moon })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.config.appearance.theme =
-                                        match this.config.appearance.theme {
-                                            ThemeMode::System => ThemeMode::Dark,
-                                            ThemeMode::Dark => ThemeMode::Light,
-                                            ThemeMode::Light => ThemeMode::System,
-                                        };
-                                    this.apply_theme(window, cx);
-                                    this.persist_config();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Settings)
-                                .label("设置")
+                                .label(format!("编码: {enc} ({})", encoding_label(cur_enc)))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.context_menu_registered =
-                                        shell_menu::is_context_menu_registered();
-                                    this.file_assoc_registered = shell_menu::is_associated();
-                                    this.active_modal =
-                                        if this.active_modal == ActiveModal::Settings {
-                                            ActiveModal::None
-                                        } else {
-                                            ActiveModal::Settings
-                                        };
-                                    cx.notify();
+                                    this.encoding_override =
+                                        next_encoding_override(this.encoding_override);
+                                    if let Some(ref arc) = this.archive {
+                                        let path = arc.path.clone();
+                                        let pw = this.archive_password.clone();
+                                        this.open_archive_path(path, pw, cx);
+                                    }
                                 })),
                         ),
-                ),
-        )
+                )
+            })
+            .child(
+                div()
+                    .id("titlebar-drag-spacer")
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(24.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .pr_2()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("toggle-material")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Palette)
+                            .label(if acrylic { "亚克力" } else { "纯色" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.config.appearance.material =
+                                    match this.config.appearance.material {
+                                        SurfaceMaterial::Acrylic => SurfaceMaterial::Solid,
+                                        SurfaceMaterial::Solid => SurfaceMaterial::Acrylic,
+                                    };
+                                this.apply_material(window);
+                                this.persist_config();
+                                if this.config.appearance.material == SurfaceMaterial::Acrylic
+                                    && !theme_dwm::supports_hardware_backdrop()
+                                {
+                                    this.toast = Some((
+                                        "Windows 10 上为避免拖动卡顿已自动保持原生纯色渲染"
+                                            .to_string(),
+                                        false,
+                                    ));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("toggle-theme")
+                            .ghost()
+                            .xsmall()
+                            .icon(if dark { IconName::Sun } else { IconName::Moon })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.config.appearance.theme = match this.config.appearance.theme {
+                                    ThemeMode::System => ThemeMode::Dark,
+                                    ThemeMode::Dark => ThemeMode::Light,
+                                    ThemeMode::Light => ThemeMode::System,
+                                };
+                                this.apply_theme(window, cx);
+                                this.persist_config();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("open-settings")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings)
+                            .label("设置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu_registered =
+                                    shell_menu::is_context_menu_registered();
+                                this.file_assoc_registered = shell_menu::is_associated();
+                                this.active_modal = if this.active_modal == ActiveModal::Settings {
+                                    ActiveModal::None
+                                } else {
+                                    ActiveModal::Settings
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("win-btn-min")
+                            .w(px(38.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.foreground)
+                            .hover(move |s| s.bg(caption_hover))
+                            .window_control_area(WindowControlArea::Min)
+                            .child(Icon::new(IconName::WindowMinimize).small()),
+                    )
+                    .child(
+                        div()
+                            .id("win-btn-max")
+                            .w(px(38.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.foreground)
+                            .hover(move |s| s.bg(caption_hover))
+                            .window_control_area(WindowControlArea::Max)
+                            .child(
+                                Icon::new(if is_maximized {
+                                    IconName::WindowRestore
+                                } else {
+                                    IconName::WindowMaximize
+                                })
+                                .small(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("win-btn-close")
+                            .w(px(40.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.foreground)
+                            .hover(move |s| s.bg(close_hover_bg).text_color(gpui::white()))
+                            .window_control_area(WindowControlArea::Close)
+                            .child(Icon::new(IconName::WindowClose).small()),
+                    ),
+            )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1786,7 +1873,7 @@ impl SnapArcView {
 }
 
 impl Render for SnapArcView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let use_translucent = self.config.appearance.material == SurfaceMaterial::Acrylic
             && theme_dwm::supports_hardware_backdrop();
         let (bg, fg, border, primary, danger) = {
@@ -1806,14 +1893,22 @@ impl Render for SnapArcView {
         };
 
         v_flex()
+            .id("snaparc-root")
+            .track_focus(&self.focus_handle)
             .relative()
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if ev.keystroke.key == "escape" && this.active_modal != ActiveModal::None {
+                    this.active_modal = ActiveModal::None;
+                    cx.notify();
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_drop(paths, cx);
             }))
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(window, cx))
             .child(self.render_toolbar(cx))
             .when_some(self.toast.clone(), |el, (msg, is_err)| {
                 el.child(

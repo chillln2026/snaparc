@@ -26,12 +26,15 @@ impl SnapArcView {
         let fill_ratio = task.fraction.clamp(0.03, 1.0);
 
         div()
+            .id("progress-overlay")
             .absolute()
             .inset_0()
             .bg(gpui::black().opacity(0.35))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
                     .w(px(420.))
@@ -138,14 +141,25 @@ impl SnapArcView {
     ) -> impl IntoElement {
         let theme = cx.theme();
         div()
+            .id("pw-modal-backdrop")
             .absolute()
             .inset_0()
             .bg(gpui::black().opacity(0.45))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.active_modal = ActiveModal::None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
+                    .id("pw-modal-card")
                     .w(px(400.))
                     .p_5()
                     .gap_4()
@@ -153,6 +167,7 @@ impl SnapArcView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         v_flex()
                             .gap_1()
@@ -218,14 +233,25 @@ impl SnapArcView {
             .collect();
 
         div()
+            .id("cmp-modal-backdrop")
             .absolute()
             .inset_0()
             .bg(gpui::black().opacity(0.45))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.active_modal = ActiveModal::None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
+                    .id("cmp-modal-card")
                     .w(px(500.))
                     .p_5()
                     .gap_4()
@@ -233,6 +259,7 @@ impl SnapArcView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .items_center()
@@ -435,14 +462,25 @@ impl SnapArcView {
         let cur_mat = self.config.appearance.material;
 
         div()
+            .id("set-modal-backdrop")
             .absolute()
             .inset_0()
             .bg(gpui::black().opacity(0.45))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.active_modal = ActiveModal::None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
+                    .id("set-modal-card")
                     .w(px(560.))
                     .p_6()
                     .gap_5()
@@ -450,6 +488,7 @@ impl SnapArcView {
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .items_center()
