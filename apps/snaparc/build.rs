@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=resources/snaparc.rc");
+    println!("cargo:rerun-if-changed=resources/snaparc.manifest");
     println!("cargo:rerun-if-changed=../../assets/icon/snaparc.ico");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -10,13 +11,12 @@ fn main() {
         let icon_dst = out_dir.join("snaparc.ico");
         std::fs::copy(&icon_src, &icon_dst).expect("failed to copy snaparc.ico into OUT_DIR");
 
-        // Embed application icon and VERSIONINFO only; GPUI already embeds the
-        // Windows 10 PerMonitorV2 / SegmentHeap manifest (`gpui.manifest.xml`).
+        // Embed application icon, PerMonitorV2/SegmentHeap manifest, and VERSIONINFO.
         embed_resource::compile(
             "resources/snaparc.rc",
             embed_resource::ParamsIncludeDirs([&out_dir]),
         )
-        .manifest_optional()
-        .expect("failed to compile Windows icon/version resources");
+        .manifest_required()
+        .expect("failed to compile Windows icon/manifest/version resources");
     }
 }
