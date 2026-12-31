@@ -82,7 +82,8 @@ impl ArchiveBackend for SevenZBackend {
         let file = File::open(&long)?;
         let file_size = file.metadata()?.len();
         let pw = make_password(options.password.as_deref());
-        let reader = ArchiveReader::new(file, pw).map_err(map_sz_error)?;
+        let reader = ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw)
+            .map_err(map_sz_error)?;
 
         let archive = reader.archive();
         let encrypted_archive = archive_has_encrypted_blocks(archive);
@@ -141,7 +142,7 @@ impl ArchiveBackend for SevenZBackend {
         let mut reader = loop {
             let file = File::open(&long)?;
             let pw = make_password(active_password.as_deref());
-            match ArchiveReader::new(file, pw) {
+            match ArchiveReader::new(BufReader::with_capacity(128 * 1024, file), pw) {
                 Ok(r) => break r,
                 Err(SzError::PasswordRequired | SzError::MaybeBadPassword(_)) => {
                     match callbacks.request_password(archive_name, retry) {
@@ -168,22 +169,15 @@ impl ArchiveBackend for SevenZBackend {
                 Some(pw) => {
                     active_password = Some(pw);
                     let file = File::open(&long)?;
-                    reader = ArchiveReader::new(file, make_password(active_password.as_deref()))
-                        .map_err(map_sz_error)?;
+                    reader = ArchiveReader::new(
+                        BufReader::with_capacity(128 * 1024, file),
+                        make_password(active_password.as_deref()),
+                    )
+                    .map_err(map_sz_error)?;
                 }
                 None => return Err(SnapError::PasswordRequired),
             }
         }
-
-        let threads = if request.io_threads > 0 {
-            request.io_threads as u32
-        } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4)
-                .clamp(1, 8)
-        };
-        reader.set_thread_count(threads);
 
         let selected_set: Option<HashSet<usize>> = request
             .selected_indices
@@ -229,6 +223,12 @@ impl ArchiveBackend for SevenZBackend {
                 total_files += 1;
             }
         }
+
+        // Adapt LZMA2 decoder thread count to archive size so small/medium 7z archives stream
+        // with low peak RAM (avoiding Lzma2ReaderMt's per-worker chunk buffers) while large
+        // multi-chunk archives still benefit from parallel decoding.
+        let decode_threads = choose_decode_threads(total_bytes, request.io_threads);
+        reader.set_thread_count(decode_threads);
 
         precreate_directories(&mut dirs_to_create)?;
 
@@ -541,6 +541,22 @@ impl ArchiveBackend for SevenZBackend {
             current_item: String::new(),
         });
         Ok((files_done, bytes_done))
+    }
+}
+
+fn choose_decode_threads(total_unpacked_bytes: u64, requested_threads: usize) -> u32 {
+    if requested_threads > 0 {
+        return (requested_threads as u32).clamp(1, 8);
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4);
+    if total_unpacked_bytes <= 64 * 1024 * 1024 {
+        1
+    } else if total_unpacked_bytes <= 256 * 1024 * 1024 {
+        cores.min(2)
+    } else {
+        cores.min(4)
     }
 }
 
