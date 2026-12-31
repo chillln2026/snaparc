@@ -1,4 +1,4 @@
-; SnapArc Windows 10 (x64) Installer Script (Inno Setup 6)
+﻿; SnapArc Windows 10 (x64) Installer Script (Inno Setup 6)
 ; Compiles SnapArc single-file executable into a lightweight native Windows 10 installer
 ; with optional HKCU Level-1 "一键解压" context menu & file association registration.
 
