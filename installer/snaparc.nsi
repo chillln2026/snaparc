@@ -34,13 +34,13 @@ OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel user
-BrandingText "SnapArc ${APP_VERSION} — Minimalist Win10 Archiver"
+BrandingText "SnapArc ${APP_VERSION} — 轻量极速 Win10 解压缩工具"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "..\assets\icon\snaparc.ico"
 !define MUI_UNICON "..\assets\icon\snaparc.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\snaparc.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "立即启动 SnapArc (Launch SnapArc)"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 SnapArc"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE-MIT"
@@ -53,7 +53,6 @@ BrandingText "SnapArc ${APP_VERSION} — Minimalist Win10 Archiver"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
-!insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
   ${IfNot} ${RunningX64}

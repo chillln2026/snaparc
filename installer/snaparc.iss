@@ -48,12 +48,12 @@ RestartApplications=no
 LicenseFile=..\LICENSE-MIT
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
 
 [Tasks]
-Name: "contextmenu"; Description: "Register Windows 10 Level-1 '一键解压 (SnapArc)' right-click menu (Recommended)"; GroupDescription: "Windows 10 Integration:"
-Name: "associations"; Description: "Associate common archive formats (.zip, .7z, .rar, .tar, .gz, .zst)"; GroupDescription: "Windows 10 Integration:"
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional Icons:"; Flags: unchecked
+Name: "contextmenu"; Description: "注册 Windows 10 一级置顶「一键解压 (SnapArc)」右键菜单（推荐）"; GroupDescription: "Windows 10 系统集成："
+Name: "associations"; Description: "关联常见压缩包格式（.zip / .7z / .rar / .tar / .gz / .zst）"; GroupDescription: "Windows 10 系统集成："
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "snaparc.exe"; Flags: ignoreversion
@@ -68,7 +68,7 @@ Name: "{autodesktop}\SnapArc"; Filename: "{app}\snaparc.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\snaparc.exe"; Parameters: "--register-context-menu"; Tasks: contextmenu; Flags: runhidden waituntilterminated
 Filename: "{app}\snaparc.exe"; Parameters: "--register-assoc"; Tasks: associations; Flags: runhidden waituntilterminated
-Filename: "{app}\snaparc.exe"; Description: "Launch SnapArc"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\snaparc.exe"; Description: "立即启动 SnapArc"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\snaparc.exe"; Parameters: "--unregister-shell"; RunOnceId: "SnapArcUnregisterShell"; Flags: runhidden waituntilterminated
