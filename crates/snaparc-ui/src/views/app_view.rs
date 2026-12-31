@@ -25,7 +25,7 @@ use snaparc_core::{
     format_bytes,
 };
 use snaparc_engine::{ArchiveEngine, quick_extract_default_dest};
-use snaparc_win::{fs_shell, shell_menu};
+use snaparc_win::{fs_shell, shell_menu, theme_dwm};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -55,6 +55,7 @@ pub struct SnapArcView {
     pub(crate) context_menu: Option<(Point<Pixels>, u32)>,
     pub(crate) preview_temp_dirs: Vec<PathBuf>,
     pub(crate) last_window_title: String,
+    pub(crate) rounded_corners_applied: bool,
     pub(crate) compress_state: CompressModalState,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) toast: Option<(String, bool)>,
@@ -142,6 +143,7 @@ impl SnapArcView {
             context_menu: None,
             preview_temp_dirs: Vec::new(),
             last_window_title: "SnapArc".to_string(),
+            rounded_corners_applied: false,
             compress_state: CompressModalState::default(),
             active_task: None,
             toast: None,
@@ -3048,8 +3050,13 @@ impl Render for SnapArcView {
             self.last_window_title = desired_title;
         }
 
+        if !self.rounded_corners_applied {
+            self.rounded_corners_applied = theme_dwm::apply_current_thread_rounded_corners(8);
+        }
+
         let dark = self.effective_dark_mode(cx);
         let pal = SkinPalette::for_mode(dark);
+        let is_maximized = window.is_maximized();
 
         v_flex()
             .id("snaparc-root")
@@ -3058,6 +3065,12 @@ impl Render for SnapArcView {
             .size_full()
             .bg(pal.list_bg)
             .text_color(pal.row_text)
+            .when(!is_maximized, |d| {
+                d.rounded(px(8.))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(pal.window_border)
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))

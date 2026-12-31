@@ -38,6 +38,7 @@ pub struct SkinPalette {
     pub menu_border: Hsla,
     pub menu_hover: Hsla,
     pub accent: Hsla,
+    pub window_border: Hsla,
 }
 
 impl SkinPalette {
@@ -76,6 +77,7 @@ impl SkinPalette {
                 menu_border: rgb(0x304156).into(),
                 menu_hover: rgb(0x26374B).into(),
                 accent: rgb(0x2BA7FF).into(),
+                window_border: rgb(0x2E435A).into(),
             }
         } else {
             Self {
@@ -111,6 +113,7 @@ impl SkinPalette {
                 menu_border: rgb(0xCBD8E6).into(),
                 menu_hover: rgb(0xE8F3FF).into(),
                 accent: rgb(0x0096F2).into(),
+                window_border: rgb(0xA8C8E8).into(),
             }
         }
     }
