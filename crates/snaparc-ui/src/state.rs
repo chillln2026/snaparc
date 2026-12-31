@@ -72,6 +72,10 @@ pub enum BgMessage {
         target_file: PathBuf,
     },
     DialogClosed(FileDialogResult),
+    Toast {
+        msg: String,
+        is_err: bool,
+    },
     Error(String),
 }
 

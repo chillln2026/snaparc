@@ -18,10 +18,13 @@ use snaparc_core::{
     format_bytes, strip_archive_stem,
 };
 use snaparc_engine::{ArchiveEngine, quick_extract_default_dest};
+use snaparc_win::quick_hud::{QuickExtractHud, QuickHudConfig};
 use snaparc_win::{fs_shell, shell_menu, theme_dwm};
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect,
@@ -137,6 +140,7 @@ struct MainWindowCtx {
     scroll_drag: Option<ScrollDrag>,
     bg_tx: BgSender,
     bg_rx: Receiver<BgMessage>,
+    detached_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     taskbar: Option<ITaskbarList3>,
     // Native Win32 Edit child controls & themed GDI resources
     search_edit: HWND,
@@ -825,6 +829,13 @@ impl MainWindowCtx {
         );
     }
 
+    fn track_detached_task(&self, handle: JoinHandle<()>) {
+        if let Ok(mut list) = self.detached_tasks.lock() {
+            list.retain(|h| !h.is_finished());
+            list.push(handle);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_extract_job(
         &mut self,
@@ -836,11 +847,18 @@ impl MainWindowCtx {
         strip_prefix: Option<String>,
         open_folder: bool,
         move_to_trash: bool,
-        _run_in_background: bool,
+        run_in_background: bool,
     ) {
         let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
         let tx = self.bg_tx.clone();
+        let theme = self.state.config.appearance.theme;
+        let material = self.state.config.appearance.material;
+        let arc_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("压缩包")
+            .to_string();
+
         let req = ExtractRequest {
             destination: dest,
             smart_mode,
@@ -852,34 +870,31 @@ impl MainWindowCtx {
             io_threads: self.state.config.io_threads,
         };
 
-        self.state.active_task = Some(ActiveTask {
-            title: format!(
-                "正在解压 {}",
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("压缩包")
-            ),
-            cancel,
-            fraction: 0.0,
-            current_item: "准备高速解压...".to_string(),
-            bytes_done: 0,
-            bytes_total: 0,
-            files_done: 0,
-            files_total: 0,
-        });
-        self.update_taskbar_progress();
-        self.invalidate();
-
-        std::thread::spawn(move || {
+        // Launch in an independent non-blocking progress window so the user can keep browsing.
+        let handle = std::thread::spawn(move || {
+            let hud = QuickExtractHud::start(
+                QuickHudConfig {
+                    title: format!("正在解压 · {arc_name}"),
+                    delay_ms: 0,
+                    theme,
+                    material,
+                    topmost: false,
+                    start_minimized: run_in_background,
+                },
+                cancel.clone(),
+            );
             let engine = ArchiveEngine::new();
-            let bridge = UiProgressBridge { tx: tx.clone() };
-            match engine.extract(&path, &req, &cancel_bg, &bridge) {
+            let res = engine.extract(&path, &req, &cancel, &hud);
+            hud.close();
+
+            match res {
                 Ok(summary) => {
-                    let trash = if move_to_trash {
-                        summary.source_volumes.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    if move_to_trash && !summary.source_volumes.is_empty() {
+                        let _ = fs_shell::move_to_recycle_bin(&summary.source_volumes);
+                    }
+                    if open_folder {
+                        let _ = fs_shell::open_and_highlight_in_explorer(&summary.highlight_path);
+                    }
                     tx.send(BgMessage::TaskSuccess {
                         toast: format!(
                             "解压完成：{} 个文件（{}），耗时 {} ms",
@@ -888,22 +903,21 @@ impl MainWindowCtx {
                             summary.elapsed_ms
                         ),
                         highlight_path: Some(summary.highlight_path),
-                        open_folder,
-                        trash_volumes: trash,
+                        open_folder: false,
+                        trash_volumes: Vec::new(),
                     });
                 }
-                Err(SnapError::PasswordRequired) => tx.send(BgMessage::NeedPassword {
-                    archive_path: path,
-                    retry: false,
+                Err(SnapError::Cancelled) => tx.send(BgMessage::Toast {
+                    msg: "已取消解压".to_string(),
+                    is_err: true,
                 }),
-                Err(SnapError::WrongPassword) => tx.send(BgMessage::NeedPassword {
-                    archive_path: path,
-                    retry: true,
+                Err(e) => tx.send(BgMessage::Toast {
+                    msg: format!("解压失败：{e}"),
+                    is_err: true,
                 }),
-                Err(SnapError::Cancelled) => tx.send(BgMessage::Error("已取消解压".to_string())),
-                Err(e) => tx.send(BgMessage::Error(format!("解压失败：{e}"))),
             }
         });
+        self.track_detached_task(handle);
     }
 
     fn preview_single_node(&mut self, nid: u32) {
@@ -1081,39 +1095,46 @@ impl MainWindowCtx {
             password,
         };
         self.state.active_modal = ActiveModal::None;
-
-        let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        let tx = self.bg_tx.clone();
-        self.state.active_task = Some(ActiveTask {
-            title: format!(
-                "正在创建 {}",
-                output_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("压缩包")
-            ),
-            cancel,
-            fraction: 0.0,
-            current_item: "扫描源文件...".to_string(),
-            bytes_done: 0,
-            bytes_total: 0,
-            files_done: 0,
-            files_total: 0,
-        });
-        self.update_taskbar_progress();
         self.invalidate();
 
-        std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        let tx = self.bg_tx.clone();
+        let theme = self.state.config.appearance.theme;
+        let material = self.state.config.appearance.material;
+        let open_folder = self.state.config.quick_extract.open_folder_after;
+        let out_name = output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("压缩包")
+            .to_string();
+
+        // Launch in an independent non-blocking progress window so the main window stays free.
+        let handle = std::thread::spawn(move || {
+            let hud = QuickExtractHud::start(
+                QuickHudConfig {
+                    title: format!("正在压缩 · {out_name}"),
+                    delay_ms: 0,
+                    theme,
+                    material,
+                    topmost: false,
+                    start_minimized: false,
+                },
+                cancel.clone(),
+            );
             let engine = ArchiveEngine::new();
-            let bridge = UiProgressBridge { tx: tx.clone() };
-            match engine.compress(&req, &cancel_bg, &bridge) {
+            let res = engine.compress(&req, &cancel, &hud);
+            hud.close();
+
+            match res {
                 Ok(summary) => {
                     let ratio = if summary.input_bytes > 0 {
                         (summary.output_bytes as f64 / summary.input_bytes as f64) * 100.0
                     } else {
                         100.0
                     };
+                    if open_folder {
+                        let _ = fs_shell::open_and_highlight_in_explorer(&summary.output_path);
+                    }
                     tx.send(BgMessage::TaskSuccess {
                         toast: format!(
                             "压缩完成：{} 个文件 → {}（压缩率 {:.1}%，{} ms）",
@@ -1123,14 +1144,27 @@ impl MainWindowCtx {
                             summary.elapsed_ms
                         ),
                         highlight_path: Some(summary.output_path),
-                        open_folder: true,
+                        open_folder: false,
                         trash_volumes: Vec::new(),
                     });
                 }
-                Err(SnapError::Cancelled) => tx.send(BgMessage::Error("已取消压缩".to_string())),
-                Err(e) => tx.send(BgMessage::Error(format!("压缩失败：{e}"))),
+                Err(SnapError::Cancelled) => {
+                    let _ = std::fs::remove_file(&req.output_path);
+                    tx.send(BgMessage::Toast {
+                        msg: "已取消压缩".to_string(),
+                        is_err: true,
+                    });
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&req.output_path);
+                    tx.send(BgMessage::Toast {
+                        msg: format!("压缩失败：{e}"),
+                        is_err: true,
+                    });
+                }
             }
         });
+        self.track_detached_task(handle);
     }
 
     fn submit_password_modal(&mut self) {
@@ -1297,7 +1331,6 @@ impl MainWindowCtx {
                     open_folder,
                     trash_volumes,
                 } => {
-                    self.state.active_task = None;
                     self.show_toast(toast, false);
                     if open_folder && let Some(ref target) = highlight_path {
                         let _ = fs_shell::open_and_highlight_in_explorer(target);
@@ -1352,6 +1385,9 @@ impl MainWindowCtx {
                         }
                         _ => {}
                     }
+                }
+                BgMessage::Toast { msg, is_err } => {
+                    self.show_toast(msg, is_err);
                 }
                 BgMessage::Error(err) => {
                     self.state.active_task = None;
@@ -2910,6 +2946,8 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
             );
         });
 
+        let detached_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
         let mut ctx = Box::new(MainWindowCtx {
             hwnd,
             state,
@@ -2920,6 +2958,7 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
             scroll_drag: None,
             bg_tx,
             bg_rx: rx,
+            detached_tasks: Arc::clone(&detached_tasks),
             taskbar,
             search_edit,
             modal_pw_edit,
@@ -2956,6 +2995,16 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        // Wait for any active independent extract/compress windows to finish cleanly
+        // so closing the main browser window never aborts an in-progress archive job.
+        let pending: Vec<JoinHandle<()>> = detached_tasks
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for handle in pending {
+            let _ = handle.join();
         }
 
         if com_ok {
