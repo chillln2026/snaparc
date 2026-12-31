@@ -1,7 +1,12 @@
 use crate::state::{
-    ActiveModal, ActiveTask, BgMessage, BgSender, CompressModalState, FileDialogResult,
-    SidebarDirRow, UiProgressBridge, bg_channel, build_sidebar_rows, encoding_label,
-    format_unix_timestamp, next_encoding_override, next_sort_field_state,
+    ALL_ENCODINGS, ActiveModal, ActiveTask, BgMessage, BgSender, CompressModalState,
+    FileDialogResult, OpenMenu, SidebarDirRow, UiProgressBridge, bg_channel, build_sidebar_rows,
+    encoding_label, encoding_short_label, format_unix_timestamp, next_sort_field_state,
+};
+use crate::views::icons::{
+    SkinPalette, archive_mini_icon, file_type_icon, file_type_label, tool_add_icon,
+    tool_encoding_icon, tool_extract_to_icon, tool_open_icon, tool_quick_extract_icon,
+    tool_settings_icon, yellow_folder_icon,
 };
 use crossbeam_channel::Receiver;
 use gpui_kit::component::{
@@ -16,11 +21,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use snaparc_core::{
     AppConfig, ArchiveFormat, CancelToken, CompressRequest, DoubleClickAction, EncodingOverride,
-    ExtractRequest, OpenOptions, OpenedArchive, SmartExtractMode, SnapError, SortField,
-    SurfaceMaterial, ThemeMode, format_bytes,
+    ExtractRequest, OpenOptions, OpenedArchive, SmartExtractMode, SnapError, SortField, ThemeMode,
+    format_bytes,
 };
 use snaparc_engine::{ArchiveEngine, quick_extract_default_dest};
-use snaparc_win::{drag_out, fs_shell, shell_menu, theme_dwm};
+use snaparc_win::{fs_shell, shell_menu};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,9 +50,11 @@ pub struct SnapArcView {
     pub(crate) list_scroll: UniformListScrollHandle,
     pub(crate) sidebar_scroll: UniformListScrollHandle,
     pub(crate) active_modal: ActiveModal,
+    pub(crate) open_menu: OpenMenu,
     pub(crate) compress_state: CompressModalState,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) toast: Option<(String, bool)>,
+    pub(crate) toast_seq: u64,
     pub(crate) file_dialog_open: bool,
     pub(crate) context_menu_registered: bool,
     pub(crate) file_assoc_registered: bool,
@@ -67,8 +74,7 @@ impl SnapArcView {
             EncodingOverride::from_config_str(&config.quick_extract.default_encoding);
         let (bg_tx, bg_rx, bg_signal) = bg_channel();
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索压缩包内文件..."));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索包内文件"));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("请输入解压密码")
@@ -127,9 +133,11 @@ impl SnapArcView {
             list_scroll: UniformListScrollHandle::new(),
             sidebar_scroll: UniformListScrollHandle::new(),
             active_modal: ActiveModal::None,
+            open_menu: OpenMenu::None,
             compress_state: CompressModalState::default(),
             active_task: None,
             toast: None,
+            toast_seq: 0,
             file_dialog_open: false,
             context_menu_registered: shell_menu::is_context_menu_registered(),
             file_assoc_registered: shell_menu::is_associated(),
@@ -161,6 +169,29 @@ impl SnapArcView {
         view
     }
 
+    pub(crate) fn show_toast(&mut self, msg: String, is_err: bool, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast = Some((msg, is_err));
+        cx.notify();
+
+        let timeout = if is_err {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(3200)
+        };
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(timeout).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.toast_seq == seq {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn effective_dark_mode(&self, cx: &App) -> bool {
         match self.config.appearance.theme {
             ThemeMode::Dark => true,
@@ -187,6 +218,71 @@ impl SnapArcView {
         let _ = self.config.save_default();
     }
 
+    pub(crate) fn close_current_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.archive = None;
+        self.archive_password = None;
+        self.current_dir = 0;
+        self.visible_nodes.clear();
+        self.selected_nodes.clear();
+        self.sidebar_rows.clear();
+        self.expanded_dirs.clear();
+        self.expanded_dirs.insert(0);
+        self.search_query.clear();
+        self.search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.open_menu = OpenMenu::None;
+        cx.notify();
+    }
+
+    pub(crate) fn go_parent_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(ref arc) = self.archive else {
+            return;
+        };
+        if self.current_dir != 0 {
+            let p = arc.tree.node(self.current_dir).parent;
+            self.current_dir = if p == snaparc_core::NO_NODE { 0 } else { p };
+            self.selected_nodes.clear();
+            self.rebuild_visible_nodes();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn enter_dir(&mut self, dir_id: u32, cx: &mut Context<Self>) {
+        let Some(ref arc) = self.archive else {
+            return;
+        };
+        self.current_dir = dir_id;
+        // Expand ancestor chain so optional sidebar stays synchronized
+        let mut anc = dir_id;
+        while anc != snaparc_core::NO_NODE {
+            self.expanded_dirs.insert(anc);
+            if anc == 0 {
+                break;
+            }
+            anc = arc.tree.node(anc).parent;
+        }
+        self.selected_nodes.clear();
+        self.rebuild_sidebar();
+        self.rebuild_visible_nodes();
+        cx.notify();
+    }
+
+    pub(crate) fn select_encoding(&mut self, mode: EncodingOverride, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        if self.encoding_override == mode {
+            cx.notify();
+            return;
+        }
+        self.encoding_override = mode;
+        if let Some(ref arc) = self.archive {
+            let path = arc.path.clone();
+            let pw = self.archive_password.clone();
+            self.open_archive_path(path, pw, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn drain_bg_messages(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         while let Ok(msg) = self.bg_rx.try_recv() {
@@ -198,13 +294,9 @@ impl SnapArcView {
                     self.selected_nodes.clear();
                     self.expanded_dirs.clear();
                     self.expanded_dirs.insert(0);
-                    let count = opened.tree.total_files();
-                    let mem = format_bytes(opened.tree.memory_bytes() as u64);
                     self.archive = Some(*opened);
                     self.rebuild_sidebar();
                     self.rebuild_visible_nodes();
-                    self.toast =
-                        Some((format!("已加载 {count} 个文件（虚拟树内存 {mem}）"), false));
                 }
                 BgMessage::NeedPassword {
                     archive_path,
@@ -236,7 +328,7 @@ impl SnapArcView {
                     trash_volumes,
                 } => {
                     self.active_task = None;
-                    self.toast = Some((toast, false));
+                    self.show_toast(toast, false, cx);
                     if open_folder && let Some(ref target) = highlight_path {
                         let _ = fs_shell::open_and_highlight_in_explorer(target);
                     }
@@ -244,28 +336,9 @@ impl SnapArcView {
                         let _ = fs_shell::move_to_recycle_bin(&trash_volumes);
                     }
                 }
-                BgMessage::DragPrepared { temp_root, paths } => {
+                BgMessage::DragPrepared { temp_root, .. } => {
                     self.active_task = None;
-                    let tx = self.bg_tx.clone();
-                    std::thread::spawn(move || {
-                        match drag_out::start_ole_file_drag(paths) {
-                            Ok(true) => {
-                                tx.send(BgMessage::TaskSuccess {
-                                    toast: "已成功拖出解压到目标位置".to_string(),
-                                    highlight_path: None,
-                                    open_folder: false,
-                                    trash_volumes: Vec::new(),
-                                });
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                tx.send(BgMessage::Error(format!("拖出解压失败：{e}")));
-                            }
-                        }
-                        // Give Explorer a short window to finish reading staged files before cleanup
-                        std::thread::sleep(Duration::from_secs(2));
-                        let _ = std::fs::remove_dir_all(temp_root);
-                    });
+                    let _ = std::fs::remove_dir_all(temp_root);
                 }
                 BgMessage::DialogClosed(res) => {
                     self.file_dialog_open = false;
@@ -299,7 +372,7 @@ impl SnapArcView {
                 }
                 BgMessage::Error(err) => {
                     self.active_task = None;
-                    self.toast = Some((err, true));
+                    self.show_toast(err, true, cx);
                 }
             }
         }
@@ -327,7 +400,50 @@ impl SnapArcView {
                 arc.tree
                     .sorted_children(self.current_dir, self.sort_field, self.sort_asc);
         } else {
-            self.visible_nodes = arc.tree.search(q, 50_000);
+            let mut results = arc.tree.search(q, 50_000);
+            let field = self.sort_field;
+            let asc = self.sort_asc;
+            results.sort_unstable_by(|&a, &b| {
+                let na = arc.tree.node(a);
+                let nb = arc.tree.node(b);
+                match (na.is_dir(), nb.is_dir()) {
+                    (true, false) => return std::cmp::Ordering::Less,
+                    (false, true) => return std::cmp::Ordering::Greater,
+                    _ => {}
+                }
+                let ord = match field {
+                    SortField::Name => arc
+                        .tree
+                        .name(a)
+                        .to_ascii_lowercase()
+                        .cmp(&arc.tree.name(b).to_ascii_lowercase()),
+                    SortField::Size => na.unpacked_size.cmp(&nb.unpacked_size),
+                    SortField::PackedSize => na.packed_size.cmp(&nb.packed_size),
+                    SortField::Modified => na.modified_unix.cmp(&nb.modified_unix),
+                    SortField::Extension => {
+                        let ea = arc
+                            .tree
+                            .name(a)
+                            .rsplit_once('.')
+                            .map_or("", |(_, e)| e)
+                            .to_ascii_lowercase();
+                        let eb = arc
+                            .tree
+                            .name(b)
+                            .rsplit_once('.')
+                            .map_or("", |(_, e)| e)
+                            .to_ascii_lowercase();
+                        ea.cmp(&eb).then_with(|| {
+                            arc.tree
+                                .name(a)
+                                .to_ascii_lowercase()
+                                .cmp(&arc.tree.name(b).to_ascii_lowercase())
+                        })
+                    }
+                };
+                if asc { ord } else { ord.reverse() }
+            });
+            self.visible_nodes = results;
         }
     }
 
@@ -340,17 +456,18 @@ impl SnapArcView {
         let tx = self.bg_tx.clone();
         let encoding = self.encoding_override;
         let cancel = CancelToken::new();
+        self.open_menu = OpenMenu::None;
         self.archive_password = password.clone();
         self.active_task = Some(ActiveTask {
             title: format!(
-                "正在索引 {}",
+                "正在打开 {}",
                 path.file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("压缩包")
             ),
             cancel,
             fraction: 0.0,
-            current_item: "读取归档元数据...".to_string(),
+            current_item: "读取归档目录...".to_string(),
             bytes_done: 0,
             bytes_total: 0,
             files_done: 0,
@@ -393,6 +510,7 @@ impl SnapArcView {
         };
         let path = arc.path.clone();
         let dest = quick_extract_default_dest(&path);
+        self.open_menu = OpenMenu::None;
         self.start_extract_job(
             path,
             dest,
@@ -411,6 +529,7 @@ impl SnapArcView {
         if self.file_dialog_open {
             return;
         }
+        self.open_menu = OpenMenu::None;
         self.file_dialog_open = true;
         let owner = fs_shell::current_active_hwnd();
         let tx = self.bg_tx.clone();
@@ -456,6 +575,7 @@ impl SnapArcView {
         if self.archive.is_none() || self.file_dialog_open {
             return;
         }
+        self.open_menu = OpenMenu::None;
         self.file_dialog_open = true;
         let owner = fs_shell::current_active_hwnd();
         let tx = self.bg_tx.clone();
@@ -594,86 +714,6 @@ impl SnapArcView {
         });
     }
 
-    /// Stage selected items to a temporary folder and invoke native Windows OLE `DoDragDrop`.
-    pub(crate) fn start_drag_out_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(ref arc) = self.archive else {
-            return;
-        };
-        if self.selected_nodes.is_empty() {
-            self.toast = Some(("请先选中要拖出的文件或文件夹".to_string(), true));
-            cx.notify();
-            return;
-        }
-        let ids: Vec<u32> = self.selected_nodes.iter().copied().collect();
-        let indices = arc.tree.collect_archive_indices(&ids);
-        let strip_prefix = if self.current_dir != 0 {
-            Some(arc.tree.full_path(self.current_dir))
-        } else {
-            None
-        };
-        let path = arc.path.clone();
-        let tx = self.bg_tx.clone();
-        let cancel = CancelToken::new();
-        let cancel_bg = cancel.clone();
-        let password = self.archive_password.clone();
-        let encoding = self.encoding_override;
-
-        self.active_task = Some(ActiveTask {
-            title: "正在准备拖出文件...".to_string(),
-            cancel,
-            fraction: 0.0,
-            current_item: "提取选中项至缓存".to_string(),
-            bytes_done: 0,
-            bytes_total: 0,
-            files_done: 0,
-            files_total: 0,
-        });
-        cx.notify();
-
-        std::thread::spawn(move || {
-            let temp_root = std::env::temp_dir().join(format!(
-                "snaparc_drag_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
-            let _ = std::fs::create_dir_all(&temp_root);
-
-            let req = ExtractRequest {
-                destination: temp_root.clone(),
-                smart_mode: SmartExtractMode::Direct,
-                conflict_policy: snaparc_core::ConflictPolicy::Overwrite,
-                password,
-                encoding,
-                selected_indices: Some(indices),
-                strip_prefix,
-                io_threads: 0,
-            };
-
-            let engine = ArchiveEngine::new();
-            let bridge = UiProgressBridge { tx: tx.clone() };
-            match engine.extract(&path, &req, &cancel_bg, &bridge) {
-                Ok(_) => {
-                    let top_paths: Vec<PathBuf> = std::fs::read_dir(&temp_root)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| e.ok().map(|entry| entry.path()))
-                        .collect();
-                    tx.send(BgMessage::DragPrepared {
-                        temp_root,
-                        paths: top_paths,
-                    });
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&temp_root);
-                    tx.send(BgMessage::Error(format!("拖出准备失败：{e}")));
-                }
-            }
-        });
-    }
-
     pub(crate) fn submit_password_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pw = self.password_input.read(cx).value().to_string();
         self.password_input
@@ -697,8 +737,7 @@ impl SnapArcView {
 
     pub(crate) fn start_compress_from_modal(&mut self, cx: &mut Context<Self>) {
         if self.compress_state.inputs.is_empty() {
-            self.toast = Some(("请先添加要压缩的文件或文件夹".to_string(), true));
-            cx.notify();
+            self.show_toast("请先添加要压缩的文件或文件夹".to_string(), true, cx);
             return;
         }
         if self.file_dialog_open {
@@ -775,7 +814,7 @@ impl SnapArcView {
                     };
                     tx.send(BgMessage::TaskSuccess {
                         toast: format!(
-                            "压缩完成：{} 个文件 → {}（压缩比 {:.1}%，{} ms）",
+                            "压缩完成：{} 个文件 → {}（压缩率 {:.1}%，{} ms）",
                             summary.files_archived,
                             format_bytes(summary.output_bytes),
                             ratio,
@@ -815,6 +854,18 @@ impl SnapArcView {
         cx.notify();
     }
 
+    pub(crate) fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = OpenMenu::None;
+        self.context_menu_registered = shell_menu::is_context_menu_registered();
+        self.file_assoc_registered = shell_menu::is_associated();
+        self.active_modal = if self.active_modal == ActiveModal::Settings {
+            ActiveModal::None
+        } else {
+            ActiveModal::Settings
+        };
+        cx.notify();
+    }
+
     pub(crate) fn toggle_context_menu(&mut self, cx: &mut Context<Self>) {
         let Ok(exe) = std::env::current_exe() else {
             return;
@@ -827,20 +878,20 @@ impl SnapArcView {
         match res {
             Ok(()) => {
                 self.context_menu_registered = shell_menu::is_context_menu_registered();
-                self.toast = Some((
+                self.show_toast(
                     if self.context_menu_registered {
                         "已注册 Win10 一级置顶「一键解压」右键菜单".to_string()
                     } else {
                         "已彻底清理 Win10 右键菜单项".to_string()
                     },
                     false,
-                ));
+                    cx,
+                );
             }
             Err(e) => {
-                self.toast = Some((format!("右键菜单更新失败：{e}"), true));
+                self.show_toast(format!("右键菜单更新失败：{e}"), true, cx);
             }
         }
-        cx.notify();
     }
 
     pub(crate) fn toggle_file_associations(&mut self, cx: &mut Context<Self>) {
@@ -859,20 +910,20 @@ impl SnapArcView {
         match res {
             Ok(()) => {
                 self.file_assoc_registered = shell_menu::is_associated();
-                self.toast = Some((
+                self.show_toast(
                     if self.file_assoc_registered {
                         "已关联常见压缩包格式".to_string()
                     } else {
                         "已取消文件关联".to_string()
                     },
                     false,
-                ));
+                    cx,
+                );
             }
             Err(e) => {
-                self.toast = Some((format!("文件关联更新失败：{e}"), true));
+                self.show_toast(format!("文件关联更新失败：{e}"), true, cx);
             }
         }
-        cx.notify();
     }
 
     pub(crate) fn set_double_click_action(
@@ -885,192 +936,222 @@ impl SnapArcView {
         if let Ok(exe) = std::env::current_exe() {
             let _ = shell_menu::update_double_click_action(&exe, action);
         }
-        self.toast = Some((
+        self.show_toast(
             match action {
                 DoubleClickAction::OpenPreview => "双击压缩包将打开极速预览窗口".to_string(),
                 DoubleClickAction::QuickExtract => "双击压缩包将直接触发一键解压".to_string(),
             },
             false,
-        ));
-        cx.notify();
+            cx,
+        );
     }
 
-    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let dark = self.effective_dark_mode(cx);
-        let acrylic = self.config.appearance.material == SurfaceMaterial::Acrylic;
-        let is_maximized = window.is_maximized();
-        let caption_hover = theme.secondary_hover;
-        let close_hover_bg = rgb(0xE81123);
+    /// Unified 360-Zip style 3-tier sky-blue header:
+    /// 1) Compact title & menu bar
+    /// 2) Classic large sky-blue icon toolbar
+    /// 3) White address bar + in-archive search box
+    fn render_header(
+        &self,
+        pal: &SkinPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let header_bg = linear_gradient(
+            180.,
+            linear_color_stop(pal.header_top, 0.),
+            linear_color_stop(pal.header_bottom, 1.),
+        );
 
-        let (archive_title, format_badge, enc_badge) = match &self.archive {
-            Some(arc) => (
-                arc.path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("压缩包")
-                    .to_string(),
-                Some(arc.format.display_name().to_string()),
-                Some(arc.detected_encoding.clone()),
-            ),
-            None => ("SnapArc".to_string(), None, None),
-        };
-
-        // Keep `WindowControlArea::Drag` strictly on non-interactive title/spacer regions
-        // so Windows `WM_NCHITTEST` returns `HTCLIENT` for interactive buttons instead of
-        // `HTCAPTION` (which swallows mouse-up inside the OS move loop).
-        h_flex()
-            .id("custom-titlebar")
-            .h(px(34.))
+        v_flex()
             .w_full()
             .flex_shrink_0()
-            .items_center()
-            .bg(theme.title_bar)
+            .bg(header_bg)
             .border_b_1()
-            .border_color(theme.title_bar_border)
+            .border_color(pal.table_header_border)
+            .child(self.render_title_row(pal, window, cx))
+            .child(self.render_big_toolbar(pal, cx))
+            .child(self.render_address_row(pal, cx))
+    }
+
+    fn render_title_row(
+        &self,
+        pal: &SkinPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dark = self.effective_dark_mode(cx);
+        let is_maximized = window.is_maximized();
+        let hover_bg = pal.header_hover;
+        let active_bg = pal.header_active;
+        let text_color = pal.header_text;
+        let close_hover = rgb(0xE81123);
+
+        let window_title = match &self.archive {
+            Some(arc) => {
+                let name = arc
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("压缩包");
+                format!("{name} - SnapArc")
+            }
+            None => "SnapArc".to_string(),
+        };
+
+        let menu_file_open = self.open_menu == OpenMenu::File;
+        let menu_action_open = self.open_menu == OpenMenu::Action;
+
+        h_flex()
+            .id("title-row")
+            .h(px(30.))
+            .w_full()
+            .items_center()
+            // Draggable left title + flexible blank drag region (strictly outside interactive buttons)
             .child(
                 h_flex()
-                    .id("titlebar-drag-left")
-                    .h_full()
-                    .pl_3()
-                    .pr_2()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .bg(theme.primary)
-                            .text_color(gpui::white())
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .flex_shrink_0()
-                            .child("SA"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .child(archive_title),
-                    )
-                    .when_some(format_badge, |el, fmt| {
-                        el.child(
-                            div()
-                                .px_2()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(theme.secondary)
-                                .text_color(theme.muted_foreground)
-                                .text_xs()
-                                .flex_shrink_0()
-                                .child(fmt),
-                        )
-                    }),
-            )
-            .when_some(enc_badge, |el, enc| {
-                let cur_enc = self.encoding_override;
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new("cycle-encoding")
-                                .ghost()
-                                .xsmall()
-                                .label(format!("编码: {enc} ({})", encoding_label(cur_enc)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.encoding_override =
-                                        next_encoding_override(this.encoding_override);
-                                    if let Some(ref arc) = this.archive {
-                                        let path = arc.path.clone();
-                                        let pw = this.archive_password.clone();
-                                        this.open_archive_path(path, pw, cx);
-                                    }
-                                })),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .id("titlebar-drag-spacer")
+                    .id("title-drag-zone")
                     .flex_1()
                     .h_full()
-                    .min_w(px(24.))
-                    .window_control_area(WindowControlArea::Drag),
+                    .min_w_0()
+                    .pl_2p5()
+                    .pr_3()
+                    .gap_2()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(archive_mini_icon())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(text_color)
+                            .child(window_title),
+                    ),
             )
+            // Classic 360 top-right lightweight text menus + theme toggle
             .child(
                 h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pr_2()
+                    .h_full()
                     .flex_shrink_0()
+                    .items_center()
+                    .gap_0p5()
+                    .pr_1()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        Button::new("toggle-material")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Palette)
-                            .label(if acrylic { "亚克力" } else { "纯色" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.config.appearance.material =
-                                    match this.config.appearance.material {
-                                        SurfaceMaterial::Acrylic => SurfaceMaterial::Solid,
-                                        SurfaceMaterial::Solid => SurfaceMaterial::Acrylic,
-                                    };
-                                this.apply_material(window);
-                                this.persist_config();
-                                if this.config.appearance.material == SurfaceMaterial::Acrylic
-                                    && !theme_dwm::supports_hardware_backdrop()
-                                {
-                                    this.toast = Some((
-                                        "Windows 10 上为避免拖动卡顿已自动保持原生纯色渲染"
-                                            .to_string(),
-                                        false,
-                                    ));
-                                }
+                        div()
+                            .id("menu-file")
+                            .px_2p5()
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_color)
+                            .when(menu_file_open, |d| d.bg(active_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_menu = if this.open_menu == OpenMenu::File {
+                                    OpenMenu::None
+                                } else {
+                                    OpenMenu::File
+                                };
                                 cx.notify();
-                            })),
+                            }))
+                            .child("文件"),
                     )
                     .child(
-                        Button::new("toggle-theme")
-                            .ghost()
-                            .xsmall()
-                            .icon(if dark { IconName::Sun } else { IconName::Moon })
+                        div()
+                            .id("menu-action")
+                            .px_2p5()
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_color)
+                            .when(menu_action_open, |d| d.bg(active_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_menu = if this.open_menu == OpenMenu::Action {
+                                    OpenMenu::None
+                                } else {
+                                    OpenMenu::Action
+                                };
+                                cx.notify();
+                            }))
+                            .child("操作"),
+                    )
+                    .child(
+                        div()
+                            .id("menu-settings")
+                            .px_2p5()
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings_modal(cx);
+                            }))
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .id("menu-help")
+                            .px_2p5()
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_menu = OpenMenu::None;
+                                this.active_modal = if this.active_modal == ActiveModal::About {
+                                    ActiveModal::None
+                                } else {
+                                    ActiveModal::About
+                                };
+                                cx.notify();
+                            }))
+                            .child("帮助"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-theme-skin")
+                            .ml_1()
+                            .w(px(26.))
+                            .h(px(24.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.config.appearance.theme = match this.config.appearance.theme {
-                                    ThemeMode::System => ThemeMode::Dark,
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                    ThemeMode::Light => ThemeMode::System,
+                                this.open_menu = OpenMenu::None;
+                                this.config.appearance.theme = if this.effective_dark_mode(cx) {
+                                    ThemeMode::Light
+                                } else {
+                                    ThemeMode::Dark
                                 };
                                 this.apply_theme(window, cx);
                                 this.persist_config();
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("open-settings")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Settings)
-                            .label("设置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu_registered =
-                                    shell_menu::is_context_menu_registered();
-                                this.file_assoc_registered = shell_menu::is_associated();
-                                this.active_modal = if this.active_modal == ActiveModal::Settings {
-                                    ActiveModal::None
-                                } else {
-                                    ActiveModal::Settings
-                                };
-                                cx.notify();
-                            })),
+                            }))
+                            .child(Icon::new(if dark { IconName::Sun } else { IconName::Moon }).xsmall()),
                     ),
             )
+            // Native Windows caption buttons (Min / Max / Close)
             .child(
                 h_flex()
                     .h_full()
@@ -1079,26 +1160,26 @@ impl SnapArcView {
                     .child(
                         div()
                             .id("win-btn-min")
-                            .w(px(38.))
+                            .w(px(36.))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme.foreground)
-                            .hover(move |s| s.bg(caption_hover))
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(hover_bg))
                             .window_control_area(WindowControlArea::Min)
                             .child(Icon::new(IconName::WindowMinimize).small()),
                     )
                     .child(
                         div()
                             .id("win-btn-max")
-                            .w(px(38.))
+                            .w(px(36.))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme.foreground)
-                            .hover(move |s| s.bg(caption_hover))
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(hover_bg))
                             .window_control_area(WindowControlArea::Max)
                             .child(
                                 Icon::new(if is_maximized {
@@ -1112,151 +1193,463 @@ impl SnapArcView {
                     .child(
                         div()
                             .id("win-btn-close")
-                            .w(px(40.))
+                            .w(px(38.))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(theme.foreground)
-                            .hover(move |s| s.bg(close_hover_bg).text_color(gpui::white()))
+                            .text_color(text_color)
+                            .hover(move |s| s.bg(close_hover).text_color(gpui::white()))
                             .window_control_area(WindowControlArea::Close)
                             .child(Icon::new(IconName::WindowClose).small()),
                     ),
             )
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    /// Classic 360-Zip large blue-icon toolbar (icon on top, centered Chinese label below).
+    fn render_big_toolbar(&self, pal: &SkinPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let has_archive = self.archive.is_some();
         let has_selection = !self.selected_nodes.is_empty();
+        let hover_bg = pal.header_hover;
+        let active_bg = pal.header_active;
+        let text_color = pal.header_text;
+        let muted_color = pal.header_muted;
+        let icon_color = pal.toolbar_icon;
+        let icon_disabled = pal.toolbar_icon_disabled;
+        let enc_open = self.open_menu == OpenMenu::Encoding;
+
+        let make_tool_btn =
+            |id: &'static str, label: &'static str, enabled: bool, active: bool, icon: Icon| {
+                v_flex()
+                    .id(id)
+                    .w(px(68.))
+                    .h(px(62.))
+                    .rounded(px(6.))
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .when(active, |d| d.bg(active_bg))
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(active_bg))
+                    })
+                    .child(icon)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if enabled { text_color } else { muted_color })
+                            .child(label),
+                    )
+            };
+
+        let format_info = self.archive.as_ref().map(|arc| {
+            (
+                arc.format.display_name().to_string(),
+                arc.tree.has_encrypted(),
+                arc.detected_encoding.clone(),
+            )
+        });
 
         h_flex()
             .w_full()
+            .h(px(72.))
             .px_3()
-            .py_2()
-            .gap_2()
             .items_center()
             .justify_between()
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
-                        Button::new("btn-open")
-                            .outline()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("打开")
+                        make_tool_btn("tb-add", "添加", true, false, tool_add_icon(icon_color))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_menu = OpenMenu::None;
+                                this.active_modal = ActiveModal::Compress;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        make_tool_btn(
+                            "tb-extract-to",
+                            if has_selection {
+                                "解压选中"
+                            } else {
+                                "解压到"
+                            },
+                            has_archive,
+                            false,
+                            tool_extract_to_icon(if has_archive {
+                                icon_color
+                            } else {
+                                icon_disabled
+                            }),
+                        )
+                        .when(has_archive, |d| {
+                            d.on_click(cx.listener(move |this, _, _, _| {
+                                this.start_extract_to_picker(has_selection);
+                            }))
+                        }),
+                    )
+                    .child(
+                        make_tool_btn(
+                            "tb-quick-extract",
+                            "一键解压",
+                            has_archive,
+                            false,
+                            tool_quick_extract_icon(if has_archive {
+                                icon_color
+                            } else {
+                                icon_disabled
+                            }),
+                        )
+                        .when(has_archive, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.start_quick_extract_current(cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        make_tool_btn("tb-open", "打开", true, false, tool_open_icon(icon_color))
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.prompt_open_archive();
                             })),
                     )
-                    .when(has_archive, |el| {
-                        el.child(
-                            Button::new("btn-quick-extract")
-                                .primary()
-                                .small()
-                                .icon(IconName::ExternalLink)
-                                .label("一键解压")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_quick_extract_current(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-extract-to")
-                                .outline()
-                                .small()
-                                .icon(IconName::Inbox)
-                                .label(if has_selection {
-                                    "解压选中项..."
-                                } else {
-                                    "解压到..."
-                                })
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.start_extract_to_picker(has_selection);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-drag-out")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .label("拖出解压")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_drag_out_selected(cx);
-                                })),
-                        )
-                    })
                     .child(
-                        Button::new("btn-new-archive")
-                            .outline()
-                            .small()
-                            .icon(IconName::Plus)
-                            .label("新建压缩")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = ActiveModal::Compress;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(h_flex().items_center().gap_2().when(has_archive, |el| {
-                el.child(
-                    Button::new("btn-toggle-sidebar")
-                        .ghost()
-                        .small()
-                        .icon(if self.config.appearance.show_sidebar_tree {
-                            IconName::PanelLeftClose
-                        } else {
-                            IconName::PanelLeft
-                        })
+                        make_tool_btn(
+                            "tb-encoding",
+                            "编码",
+                            true,
+                            enc_open,
+                            tool_encoding_icon(icon_color),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.config.appearance.show_sidebar_tree =
-                                !this.config.appearance.show_sidebar_tree;
-                            this.persist_config();
+                            this.open_menu = if this.open_menu == OpenMenu::Encoding {
+                                OpenMenu::None
+                            } else {
+                                OpenMenu::Encoding
+                            };
                             cx.notify();
                         })),
+                    )
+                    .child(
+                        make_tool_btn(
+                            "tb-settings",
+                            "工具设置",
+                            true,
+                            false,
+                            tool_settings_icon(icon_color),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings_modal(cx);
+                        })),
+                    ),
+            )
+            // Subtle archive format badge on right (clean replacement for 360's shield area)
+            .when_some(format_info, |el, (fmt, has_enc, enc)| {
+                el.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(pal.header_hover)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                                .child(fmt),
+                        )
+                        .child(div().text_xs().text_color(muted_color).child("·"))
+                        .child(div().text_xs().text_color(muted_color).child(enc))
+                        .when(has_enc, |d| {
+                            d.child(Icon::new(IconName::EyeOff).xsmall().text_color(muted_color))
+                        }),
                 )
-                .child(
-                    div().w(px(230.)).child(
+            })
+    }
+
+    /// Classic 360-Zip navigation row: up/tree/root buttons + white address bar + white search input.
+    fn render_address_row(&self, pal: &SkinPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_archive = self.archive.is_some();
+        let can_up = has_archive && self.current_dir != 0;
+        let show_sidebar = self.config.appearance.show_sidebar_tree;
+        let hover_bg = pal.header_hover;
+        let active_bg = pal.header_active;
+        let nav_icon_color = pal.accent;
+        let nav_disabled = pal.toolbar_icon_disabled;
+        let searching = !self.search_query.trim().is_empty();
+        let search_count = self.visible_nodes.len();
+
+        let (archive_name, unpacked_text, breadcrumbs): (String, String, Vec<(u32, String)>) =
+            match &self.archive {
+                Some(arc) => (
+                    arc.path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("压缩包")
+                        .to_string(),
+                    format_bytes(arc.tree.total_unpacked_bytes()),
+                    arc.tree
+                        .breadcrumbs(self.current_dir)
+                        .into_iter()
+                        .map(|(id, name)| (id, name.to_string()))
+                        .collect(),
+                ),
+                None => (String::new(), String::new(), Vec::new()),
+            };
+
+        let row_text = pal.row_text;
+        let row_muted = pal.row_muted;
+        let addr_hover = pal.row_hover;
+
+        h_flex()
+            .w_full()
+            .h(px(38.))
+            .px_2p5()
+            .pb_2()
+            .gap_1p5()
+            .items_center()
+            // Left quick nav icons: Up, Sidebar Tree toggle, Root
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("nav-up")
+                            .size(px(26.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(can_up, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.go_parent_dir(cx);
+                                    }))
+                            })
+                            .child(Icon::new(IconName::ArrowUp).small().text_color(if can_up {
+                                nav_icon_color
+                            } else {
+                                nav_disabled
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("nav-toggle-tree")
+                            .size(px(26.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(show_sidebar, |d| d.bg(active_bg))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.appearance.show_sidebar_tree =
+                                    !this.config.appearance.show_sidebar_tree;
+                                this.persist_config();
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if show_sidebar {
+                                    IconName::PanelLeftClose
+                                } else {
+                                    IconName::PanelLeft
+                                })
+                                .small()
+                                .text_color(nav_icon_color),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("nav-root")
+                            .size(px(26.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(can_up, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.enter_dir(0, cx);
+                                    }))
+                            })
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .small()
+                                    .text_color(if can_up {
+                                        nav_icon_color
+                                    } else {
+                                        nav_disabled
+                                    }),
+                            ),
+                    ),
+            )
+            // Classic crisp white 360 address bar
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(3.))
+                    .bg(pal.addr_bg)
+                    .border_1()
+                    .border_color(pal.addr_border)
+                    .child(archive_mini_icon())
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_0p5()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(row_text)
+                            .map(|el| {
+                                if !has_archive {
+                                    el.child(
+                                        div()
+                                            .truncate()
+                                            .text_color(row_muted)
+                                            .child("点击「打开」或拖入压缩包即可高速浏览"),
+                                    )
+                                } else if searching {
+                                    el.child(
+                                        div().truncate().text_color(pal.accent).child(format!(
+                                            "搜索「{}」— 找到 {search_count} 项",
+                                            self.search_query.trim()
+                                        )),
+                                    )
+                                } else if breadcrumbs.is_empty() {
+                                    el.child(div().truncate().child(format!(
+                                        "{archive_name} - 解包大小为 {unpacked_text}"
+                                    )))
+                                } else {
+                                    el.child(
+                                        div()
+                                            .id("addr-root")
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .hover(move |s| s.bg(addr_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.enter_dir(0, cx);
+                                            }))
+                                            .child(archive_name),
+                                    )
+                                    .children(breadcrumbs.into_iter().map(|(cid, cname)| {
+                                        h_flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px_0p5()
+                                                    .text_color(row_muted)
+                                                    .child("\\"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("addr-seg", cid as usize))
+                                                    .px_1()
+                                                    .rounded(px(3.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(addr_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.enter_dir(cid, cx);
+                                                    }))
+                                                    .child(cname),
+                                            )
+                                    }))
+                                }
+                            }),
+                    )
+                    // Right quick encoding selector trigger inside address bar
+                    .when(has_archive, |el| {
+                        let cur_short = encoding_short_label(self.encoding_override);
+                        el.child(
+                            h_flex()
+                                .id("addr-enc-trigger")
+                                .px_1p5()
+                                .h(px(20.))
+                                .rounded(px(3.))
+                                .items_center()
+                                .gap_0p5()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(row_muted)
+                                .hover(move |s| s.bg(addr_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_menu = if this.open_menu == OpenMenu::Encoding {
+                                        OpenMenu::None
+                                    } else {
+                                        OpenMenu::Encoding
+                                    };
+                                    cx.notify();
+                                }))
+                                .child(cur_short)
+                                .child(Icon::new(IconName::ChevronDown).xsmall()),
+                        )
+                    }),
+            )
+            // Classic white search box ("搜索包内文件")
+            .child(
+                div()
+                    .w(px(210.))
+                    .flex_shrink_0()
+                    .rounded(px(3.))
+                    .bg(pal.addr_bg)
+                    .child(
                         Input::new(&self.search_input)
                             .small()
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).xsmall()),
                     ),
-                )
-            }))
+            )
     }
 
-    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_welcome(&self, pal: &SkinPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_text = pal.row_text;
+        let row_muted = pal.row_muted;
+
         v_flex()
             .flex_1()
             .w_full()
+            .bg(pal.list_bg)
             .items_center()
             .justify_center()
-            .p_8()
+            .p_6()
             .child(
                 v_flex()
-                    .w(px(520.))
-                    .p_8()
-                    .gap_5()
+                    .w(px(480.))
+                    .p_7()
+                    .gap_4()
                     .items_center()
-                    .rounded(px(16.))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.45))
+                    .border_color(pal.table_header_border)
+                    .bg(pal.sidebar_bg)
                     .child(
                         div()
-                            .size(px(56.))
-                            .rounded(px(14.))
-                            .bg(theme.primary)
+                            .size(px(52.))
+                            .rounded(px(12.))
+                            .bg(pal.accent)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_color(gpui::white())
-                            .text_xl()
+                            .text_lg()
                             .font_weight(FontWeight::BOLD)
                             .child("SA"),
                     )
@@ -1266,16 +1659,16 @@ impl SnapArcView {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
+                                    .text_color(row_text)
                                     .child("SnapArc — 极速轻量解压缩"),
                             )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("拖入压缩包即时浏览 · 拖入文件或文件夹立即打包"),
+                                    .text_xs()
+                                    .text_color(row_muted)
+                                    .child("拖入压缩包立即浏览 · 拖入文件或文件夹立即打包"),
                             ),
                     )
                     .child(
@@ -1284,6 +1677,7 @@ impl SnapArcView {
                             .child(
                                 Button::new("welcome-open")
                                     .primary()
+                                    .small()
                                     .icon(IconName::FolderOpen)
                                     .label("打开压缩包")
                                     .on_click(cx.listener(|this, _, _, _| {
@@ -1293,6 +1687,7 @@ impl SnapArcView {
                             .child(
                                 Button::new("welcome-compress")
                                     .outline()
+                                    .small()
                                     .icon(IconName::Plus)
                                     .label("新建压缩包")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1303,37 +1698,34 @@ impl SnapArcView {
                             .child(
                                 Button::new("welcome-settings")
                                     .ghost()
+                                    .small()
                                     .icon(IconName::Settings)
                                     .label("右键菜单与设置")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.context_menu_registered =
-                                            shell_menu::is_context_menu_registered();
-                                        this.file_assoc_registered = shell_menu::is_associated();
-                                        this.active_modal = ActiveModal::Settings;
-                                        cx.notify();
+                                        this.open_settings_modal(cx);
                                     })),
                             ),
                     )
                     .child(
-                        h_flex().gap_2().flex_wrap().justify_center().children(
+                        h_flex().gap_1p5().flex_wrap().justify_center().children(
                             [
                                 "ZIP 多核",
                                 "7z LZMA2",
                                 "TAR / GZ / ZST",
-                                "RAR5 只读",
+                                "RAR5",
                                 "GBK 乱码修复",
                             ]
                             .into_iter()
                             .map(|tag| {
                                 div()
                                     .px_2()
-                                    .py(px(3.))
-                                    .rounded(px(6.))
-                                    .bg(theme.background.opacity(0.65))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(pal.list_bg)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(pal.table_header_border)
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(row_muted)
                                     .child(tag)
                             }),
                         ),
@@ -1341,22 +1733,19 @@ impl SnapArcView {
             )
     }
 
-    fn render_browser(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let Some(ref arc) = self.archive else {
+    fn render_browser(&self, pal: &SkinPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.archive.is_none() {
             return div().flex_1().into_any_element();
-        };
+        }
 
-        let breadcrumbs: Vec<(u32, String)> = arc
-            .tree
-            .breadcrumbs(self.current_dir)
-            .into_iter()
-            .map(|(id, name)| (id, name.to_string()))
-            .collect();
-        let cur_dir = self.current_dir;
+        let dark = self.effective_dark_mode(cx);
+        let pal_copy = *pal;
         let show_sidebar = self.config.appearance.show_sidebar_tree;
         let sidebar_len = self.sidebar_rows.len();
-        let row_len = self.visible_nodes.len();
+        let searching = !self.search_query.trim().is_empty();
+        // Classic 360-Zip behavior: pin `.. (上级目录)` as row 0 when browsing directories.
+        let show_parent_row = !searching;
+        let list_len = self.visible_nodes.len() + usize::from(show_parent_row);
 
         let sort_icon = |field: SortField| {
             if self.sort_field == field {
@@ -1370,6 +1759,14 @@ impl SnapArcView {
             }
         };
 
+        let table_header_bg = linear_gradient(
+            180.,
+            linear_color_stop(pal.table_header_top, 0.),
+            linear_color_stop(pal.table_header_bottom, 1.),
+        );
+        let sep_color = pal.table_header_sep;
+        let header_hover = pal.row_hover;
+
         let entity = cx.entity().clone();
         let entity_sidebar = cx.entity().clone();
 
@@ -1377,24 +1774,26 @@ impl SnapArcView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .bg(pal.list_bg)
+            // Optional collapsible directory tree sidebar (hidden by default like 360压缩)
             .when(show_sidebar, |el| {
                 el.child(
                     v_flex()
-                        .w(px(228.))
+                        .w(px(210.))
                         .h_full()
                         .flex_shrink_0()
                         .border_r_1()
-                        .border_color(theme.border)
-                        .bg(theme.sidebar.opacity(0.65))
-                        .p_2()
+                        .border_color(pal.sidebar_border)
+                        .bg(pal.sidebar_bg)
+                        .p_1p5()
                         .child(
                             div()
                                 .px_2()
-                                .pb_2()
+                                .pb_1p5()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child("目录结构"),
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.row_muted)
+                                .child("目录树"),
                         )
                         .child(
                             uniform_list(
@@ -1402,13 +1801,13 @@ impl SnapArcView {
                                 sidebar_len,
                                 move |range, _window, cx| {
                                     let view = entity_sidebar.read(cx);
-                                    let t = cx.theme();
+                                    let p = pal_copy;
                                     range
                                         .filter_map(|ix| view.sidebar_rows.get(ix))
                                         .map(|row| {
                                             let nid = row.node_id;
                                             let is_active = view.current_dir == nid;
-                                            let pad_left = px((row.depth as f32) * 14.0 + 6.0);
+                                            let pad_left = px((row.depth as f32) * 14.0 + 4.0);
                                             let has_kids = row.has_child_dirs;
                                             let expanded = row.expanded;
                                             let ent_click = entity_sidebar.clone();
@@ -1416,28 +1815,25 @@ impl SnapArcView {
 
                                             h_flex()
                                                 .id(("sdir", nid as usize))
-                                                .h(px(28.))
+                                                .h(px(25.))
                                                 .w_full()
                                                 .pl(pad_left)
                                                 .pr_2()
                                                 .gap_1()
                                                 .items_center()
-                                                .rounded(px(6.))
+                                                .rounded(px(4.))
                                                 .cursor_pointer()
-                                                .when(is_active, |d| d.bg(t.list_active))
-                                                .hover(|s| s.bg(t.list_hover))
+                                                .when(is_active, |d| d.bg(p.row_selected))
+                                                .hover(move |s| s.bg(p.row_hover))
                                                 .on_click(move |_, _, cx| {
                                                     ent_click.update(cx, |this, cx| {
-                                                        this.current_dir = nid;
-                                                        this.selected_nodes.clear();
-                                                        this.rebuild_visible_nodes();
-                                                        cx.notify();
+                                                        this.enter_dir(nid, cx);
                                                     });
                                                 })
                                                 .child(
                                                     div()
                                                         .id(("stog", nid as usize))
-                                                        .w(px(16.))
+                                                        .w(px(14.))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
@@ -1466,25 +1862,17 @@ impl SnapArcView {
                                                                     IconName::ChevronRight
                                                                 })
                                                                 .xsmall()
-                                                                .text_color(t.muted_foreground),
+                                                                .text_color(p.row_muted),
                                                             )
                                                         }),
                                                 )
-                                                .child(
-                                                    Icon::new(if is_active {
-                                                        IconName::FolderOpen
-                                                    } else {
-                                                        IconName::Folder
-                                                    })
-                                                    .xsmall()
-                                                    .text_color(t.primary),
-                                                )
+                                                .child(yellow_folder_icon(&p, 14.))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .truncate()
                                                         .text_xs()
-                                                        .text_color(t.foreground)
+                                                        .text_color(p.row_text)
                                                         .child(row.name.clone()),
                                                 )
                                         })
@@ -1496,105 +1884,36 @@ impl SnapArcView {
                         ),
                 )
             })
+            // Main classic 5-column 360 file table
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    // Breadcrumbs bar
+                    // 5-column table header: 名称 | 压缩前 | 压缩后 | 类型 | 修改日期
                     .child(
                         h_flex()
-                            .h(px(36.))
-                            .px_3()
-                            .gap_1()
+                            .h(px(27.))
+                            .w_full()
                             .items_center()
+                            .bg(table_header_bg)
                             .border_b_1()
-                            .border_color(theme.border)
-                            .child(
-                                Button::new("nav-up")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ArrowUp)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ref arc) = this.archive
-                                            && this.current_dir != 0
-                                        {
-                                            let p = arc.tree.node(this.current_dir).parent;
-                                            this.current_dir =
-                                                if p == snaparc_core::NO_NODE { 0 } else { p };
-                                            this.selected_nodes.clear();
-                                            this.rebuild_visible_nodes();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("crumb-root")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("根目录")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.current_dir = 0;
-                                        this.selected_nodes.clear();
-                                        this.rebuild_visible_nodes();
-                                        cx.notify();
-                                    })),
-                            )
-                            .children(breadcrumbs.into_iter().map(|(cid, cname)| {
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        Button::new(("crumb", cid as usize))
-                                            .ghost()
-                                            .xsmall()
-                                            .label(cname)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.current_dir = cid;
-                                                this.selected_nodes.clear();
-                                                this.rebuild_visible_nodes();
-                                                cx.notify();
-                                            })),
-                                    )
-                            }))
-                            .when(!self.search_query.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .ml_2()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(theme.primary.opacity(0.15))
-                                        .text_xs()
-                                        .text_color(theme.primary)
-                                        .child(format!("搜索结果: {row_len} 项")),
-                                )
-                            }),
-                    )
-                    // Column header bar
-                    .child(
-                        h_flex()
-                            .h(px(32.))
-                            .px_3()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .bg(theme.secondary.opacity(0.35))
+                            .border_color(pal.table_header_border)
                             .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
+                            .text_color(pal.table_header_text)
                             .child(
                                 h_flex()
+                                    .id("sort-name")
                                     .flex_1()
                                     .min_w_0()
+                                    .h_full()
+                                    .px_3()
                                     .gap_1()
+                                    .items_center()
                                     .cursor_pointer()
-                                    .id("sort-name")
+                                    .border_r_1()
+                                    .border_color(sep_color)
+                                    .hover(move |s| s.bg(header_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let (f, a) = next_sort_field_state(
                                             this.sort_field,
@@ -1613,11 +1932,17 @@ impl SnapArcView {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(108.))
-                                    .justify_end()
-                                    .gap_1()
-                                    .cursor_pointer()
                                     .id("sort-size")
+                                    .w(px(96.))
+                                    .h_full()
+                                    .px_2p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .justify_end()
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(sep_color)
+                                    .hover(move |s| s.bg(header_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let (f, a) = next_sort_field_state(
                                             this.sort_field,
@@ -1629,18 +1954,24 @@ impl SnapArcView {
                                         this.rebuild_visible_nodes();
                                         cx.notify();
                                     }))
-                                    .child("原始大小")
+                                    .child("压缩前")
                                     .when_some(sort_icon(SortField::Size), |d, ic| {
                                         d.child(Icon::new(ic).xsmall())
                                     }),
                             )
                             .child(
                                 h_flex()
-                                    .w(px(108.))
-                                    .justify_end()
-                                    .gap_1()
-                                    .cursor_pointer()
                                     .id("sort-packed")
+                                    .w(px(96.))
+                                    .h_full()
+                                    .px_2p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .justify_end()
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(sep_color)
+                                    .hover(move |s| s.bg(header_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let (f, a) = next_sort_field_state(
                                             this.sort_field,
@@ -1659,11 +1990,43 @@ impl SnapArcView {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(142.))
-                                    .justify_end()
+                                    .id("sort-type")
+                                    .w(px(116.))
+                                    .h_full()
+                                    .px_2p5()
                                     .gap_1()
+                                    .items_center()
                                     .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(sep_color)
+                                    .hover(move |s| s.bg(header_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let (f, a) = next_sort_field_state(
+                                            this.sort_field,
+                                            this.sort_asc,
+                                            SortField::Extension,
+                                        );
+                                        this.sort_field = f;
+                                        this.sort_asc = a;
+                                        this.rebuild_visible_nodes();
+                                        cx.notify();
+                                    }))
+                                    .child("类型")
+                                    .when_some(sort_icon(SortField::Extension), |d, ic| {
+                                        d.child(Icon::new(ic).xsmall())
+                                    }),
+                            )
+                            .child(
+                                h_flex()
                                     .id("sort-mtime")
+                                    .w(px(138.))
+                                    .h_full()
+                                    .px_3()
+                                    .gap_1()
+                                    .items_center()
+                                    .justify_end()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(header_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let (f, a) = next_sort_field_state(
                                             this.sort_field,
@@ -1675,290 +2038,577 @@ impl SnapArcView {
                                         this.rebuild_visible_nodes();
                                         cx.notify();
                                     }))
-                                    .child("修改时间")
+                                    .child("修改日期")
                                     .when_some(sort_icon(SortField::Modified), |d, ic| {
                                         d.child(Icon::new(ic).xsmall())
                                     }),
                             ),
                     )
-                    // Virtualized 120fps file list
-                    .child(
-                        uniform_list("archive-file-list", row_len, move |range, _window, cx| {
-                            let view = entity.read(cx);
-                            let Some(ref arc) = view.archive else {
-                                return Vec::new();
-                            };
-                            let t = cx.theme();
-                            let searching = !view.search_query.trim().is_empty();
+                    // Virtualized file list or clean empty-state message
+                    .map(|el| {
+                        if list_len == 0 {
+                            el.child(
+                                v_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(pal.row_muted)
+                                            .child(if searching {
+                                                "未找到匹配的文件"
+                                            } else {
+                                                "此文件夹为空"
+                                            }),
+                                    ),
+                            )
+                        } else {
+                            el.child(
+                                uniform_list(
+                                    "archive-file-list",
+                                    list_len,
+                                    move |range, _window, cx| {
+                                        let view = entity.read(cx);
+                                        let Some(ref arc) = view.archive else {
+                                            return Vec::new();
+                                        };
+                                        let p = pal_copy;
+                                        let is_searching = !view.search_query.trim().is_empty();
+                                        let has_parent_row = !is_searching;
 
-                            range
-                                .filter_map(|ix| view.visible_nodes.get(ix).copied())
-                                .map(|nid| {
-                                    let node = *arc.tree.node(nid);
-                                    let is_dir = node.is_dir();
-                                    let is_enc = node.is_encrypted();
-                                    let selected = view.selected_nodes.contains(&nid);
-                                    let display_name = if searching {
-                                        arc.tree.full_path(nid)
-                                    } else {
-                                        arc.tree.name(nid).to_string()
-                                    };
-                                    let size_text = if is_dir && node.unpacked_size == 0 {
-                                        "—".to_string()
-                                    } else {
-                                        format_bytes(node.unpacked_size)
-                                    };
-                                    let packed_text = if is_dir && node.packed_size == 0 {
-                                        "—".to_string()
-                                    } else {
-                                        format_bytes(node.packed_size)
-                                    };
-                                    let time_text = format_unix_timestamp(node.modified_unix);
-                                    let ent = entity.clone();
-
-                                    h_flex()
-                                        .id(("frow", nid as usize))
-                                        .h(px(32.))
-                                        .w_full()
-                                        .px_3()
-                                        .items_center()
-                                        .border_b_1()
-                                        .border_color(t.border.opacity(0.35))
-                                        .when(selected, |d| d.bg(t.list_active))
-                                        .hover(|s| s.bg(t.list_hover))
-                                        .on_click(move |ev, _, cx| {
-                                            ent.update(cx, |this, cx| {
-                                                if ev.click_count() >= 2 && is_dir {
-                                                    this.current_dir = nid;
-                                                    this.expanded_dirs.insert(nid);
-                                                    this.selected_nodes.clear();
-                                                    this.rebuild_sidebar();
-                                                    this.rebuild_visible_nodes();
-                                                } else if ev.modifiers().control {
-                                                    if !this.selected_nodes.remove(&nid) {
-                                                        this.selected_nodes.insert(nid);
-                                                    }
-                                                } else {
-                                                    this.selected_nodes.clear();
-                                                    this.selected_nodes.insert(nid);
+                                        range
+                                            .filter_map(|ix| {
+                                                if has_parent_row && ix == 0 {
+                                                    let ent = entity.clone();
+                                                    return Some(
+                                                        h_flex()
+                                                            .id("frow-parent")
+                                                            .h(px(26.))
+                                                            .w_full()
+                                                            .items_center()
+                                                            .hover(move |s| s.bg(p.row_hover))
+                                                            .on_click(move |ev, _, cx| {
+                                                                ent.update(cx, |this, cx| {
+                                                                    this.open_menu = OpenMenu::None;
+                                                                    if ev.click_count() >= 2 {
+                                                                        this.go_parent_dir(cx);
+                                                                    } else {
+                                                                        this.selected_nodes.clear();
+                                                                        cx.notify();
+                                                                    }
+                                                                });
+                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .px_3()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(yellow_folder_icon(&p, 16.))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .truncate()
+                                                                            .text_xs()
+                                                                            .text_color(p.row_text)
+                                                                            .child(".. (上级目录)"),
+                                                                    ),
+                                                            )
+                                                            .child(div().w(px(96.)).px_2p5())
+                                                            .child(div().w(px(96.)).px_2p5())
+                                                            .child(
+                                                                div()
+                                                                    .w(px(116.))
+                                                                    .px_2p5()
+                                                                    .text_xs()
+                                                                    .text_color(p.row_muted)
+                                                                    .child("文件夹"),
+                                                            )
+                                                            .child(div().w(px(138.)).px_3())
+                                                            .into_any_element(),
+                                                    );
                                                 }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Icon::new(if is_dir {
-                                                        IconName::Folder
-                                                    } else {
-                                                        IconName::File
-                                                    })
-                                                    .small()
-                                                    .text_color(if is_dir {
-                                                        t.primary
-                                                    } else {
-                                                        t.muted_foreground
-                                                    }),
+
+                                                let node_ix =
+                                                    ix - usize::from(has_parent_row);
+                                                let nid = *view.visible_nodes.get(node_ix)?;
+                                                let node = *arc.tree.node(nid);
+                                                let is_dir = node.is_dir();
+                                                let is_enc = node.is_encrypted();
+                                                let selected = view.selected_nodes.contains(&nid);
+                                                let raw_name = arc.tree.name(nid);
+                                                let display_name = if is_searching {
+                                                    arc.tree.full_path(nid)
+                                                } else {
+                                                    raw_name.to_string()
+                                                };
+                                                let type_text = file_type_label(raw_name, is_dir);
+                                                let size_text = if is_dir && node.unpacked_size == 0
+                                                {
+                                                    String::new()
+                                                } else {
+                                                    format_bytes(node.unpacked_size)
+                                                };
+                                                let packed_text = if is_dir && node.packed_size == 0
+                                                {
+                                                    String::new()
+                                                } else {
+                                                    format_bytes(node.packed_size)
+                                                };
+                                                let time_text = if node.modified_unix <= 0 {
+                                                    String::new()
+                                                } else {
+                                                    format_unix_timestamp(node.modified_unix)
+                                                };
+                                                let ent = entity.clone();
+
+                                                Some(
+                                                    h_flex()
+                                                        .id(("frow", nid as usize))
+                                                        .h(px(26.))
+                                                        .w_full()
+                                                        .items_center()
+                                                        .when(selected, |d| {
+                                                            d.bg(p.row_selected)
+                                                                .border_1()
+                                                                .border_color(p.row_selected_border)
+                                                        })
+                                                        .when(!selected, |d| {
+                                                            d.hover(move |s| s.bg(p.row_hover))
+                                                        })
+                                                        .on_click(move |ev, _, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.open_menu = OpenMenu::None;
+                                                                if ev.click_count() >= 2 && is_dir {
+                                                                    this.enter_dir(nid, cx);
+                                                                } else if ev.modifiers().control {
+                                                                    if !this
+                                                                        .selected_nodes
+                                                                        .remove(&nid)
+                                                                    {
+                                                                        this.selected_nodes
+                                                                            .insert(nid);
+                                                                    }
+                                                                    cx.notify();
+                                                                } else {
+                                                                    this.selected_nodes.clear();
+                                                                    this.selected_nodes.insert(nid);
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .px_3()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(if is_dir {
+                                                                    yellow_folder_icon(&p, 16.)
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    file_type_icon(raw_name, dark)
+                                                                        .into_any_element()
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .truncate()
+                                                                        .text_xs()
+                                                                        .text_color(p.row_text)
+                                                                        .child(display_name),
+                                                                )
+                                                                .when(is_enc, |d| {
+                                                                    d.child(
+                                                                        Icon::new(IconName::EyeOff)
+                                                                            .xsmall()
+                                                                            .text_color(
+                                                                                p.row_muted,
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(96.))
+                                                                .px_2p5()
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .text_color(p.row_muted)
+                                                                .child(size_text),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(96.))
+                                                                .px_2p5()
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .text_color(p.row_muted)
+                                                                .child(packed_text),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(116.))
+                                                                .px_2p5()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .text_color(p.row_muted)
+                                                                .child(type_text),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(138.))
+                                                                .px_3()
+                                                                .text_right()
+                                                                .text_xs()
+                                                                .text_color(p.row_muted)
+                                                                .child(time_text),
+                                                        )
+                                                        .into_any_element(),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .text_color(t.foreground)
-                                                        .child(display_name),
-                                                )
-                                                .when(is_enc, |d| {
-                                                    d.child(
-                                                        Icon::new(IconName::EyeOff)
-                                                            .xsmall()
-                                                            .text_color(t.muted_foreground),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(108.))
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(t.muted_foreground)
-                                                .child(size_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(108.))
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(t.muted_foreground)
-                                                .child(packed_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(142.))
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(t.muted_foreground)
-                                                .child(time_text),
-                                        )
-                                })
-                                .collect()
-                        })
-                        .flex_1()
-                        .track_scroll(&self.list_scroll),
-                    )
-                    .when(row_len == 0 && cur_dir == 0, |el| el),
+                                            })
+                                            .collect()
+                                    },
+                                )
+                                .flex_1()
+                                .track_scroll(&self.list_scroll),
+                            )
+                        }
+                    }),
             )
             .into_any_element()
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let left_info = match &self.archive {
+    /// Clean 360-Zip bottom status bar: `大小: 94.1 MB  共 240 个文件 和 39 个文件夹  压缩率 41.4%`.
+    fn render_status_bar(&self, pal: &SkinPalette) -> impl IntoElement {
+        let status_text = match &self.archive {
             Some(arc) => {
                 let ratio = if arc.tree.total_unpacked_bytes() > 0 {
                     (arc.file_size as f64 / arc.tree.total_unpacked_bytes() as f64) * 100.0
                 } else {
                     100.0
                 };
-                format!(
-                    "共 {} 个文件 · {} 个文件夹 · 原始 {} · 压缩包 {} ({:.0}%) · 已选 {} 项",
+                let mut text = format!(
+                    "大小: {}   共 {} 个文件 和 {} 个文件夹   压缩率 {:.1}%",
+                    format_bytes(arc.file_size),
                     arc.tree.total_files(),
                     arc.tree.total_dirs(),
-                    format_bytes(arc.tree.total_unpacked_bytes()),
-                    format_bytes(arc.file_size),
                     ratio,
-                    self.selected_nodes.len(),
-                )
+                );
+                if !self.selected_nodes.is_empty() {
+                    text.push_str(&format!("   已选 {} 项", self.selected_nodes.len()));
+                }
+                text
             }
             None => "就绪 · 支持 ZIP / 7z / TAR / GZ / ZST / RAR5".to_string(),
         };
 
-        let right_info = match &self.archive {
-            Some(arc) => format!(
-                "索引内存 {} · {}",
-                format_bytes(arc.tree.memory_bytes() as u64),
-                if ArchiveEngine::rar_enabled() {
-                    "RAR5 只读就绪"
-                } else {
-                    "纯开源无 RAR 版"
-                }
-            ),
-            None => {
-                if ArchiveEngine::rar_enabled() {
-                    "单文件引擎 · RAR5 只读就绪".to_string()
-                } else {
-                    "单文件引擎 · 纯开源无 RAR 版".to_string()
-                }
-            }
-        };
-
         h_flex()
-            .h(px(28.))
+            .h(px(26.))
             .w_full()
+            .flex_shrink_0()
             .px_3()
             .items_center()
             .justify_between()
             .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.secondary.opacity(0.4))
+            .border_color(pal.status_border)
+            .bg(pal.status_bg)
             .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(left_info)
-            .child(right_info)
+            .text_color(pal.status_text)
+            .child(status_text)
+    }
+
+    /// Dropdown menus triggered from top header (`文件`, `操作`, `编码`).
+    fn render_open_menu(&self, pal: &SkinPalette, cx: &mut Context<Self>) -> AnyElement {
+        if self.open_menu == OpenMenu::None {
+            return div().into_any_element();
+        }
+        let has_archive = self.archive.is_some();
+        let has_selection = !self.selected_nodes.is_empty();
+        let menu_hover = pal.menu_hover;
+        let text_color = pal.row_text;
+        let muted = pal.row_muted;
+
+        let menu_item = |id: &'static str, label: &'static str, enabled: bool| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .h(px(28.))
+                .px_3()
+                .items_center()
+                .justify_between()
+                .rounded(px(4.))
+                .text_xs()
+                .text_color(if enabled { text_color } else { muted })
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(move |s| s.bg(menu_hover))
+                })
+                .child(label)
+        };
+
+        let panel = match self.open_menu {
+            OpenMenu::None => return div().into_any_element(),
+            OpenMenu::File => v_flex()
+                .id("popup-file")
+                .absolute()
+                .top(px(30.))
+                .right(px(220.))
+                .w(px(164.))
+                .p_1()
+                .rounded(px(6.))
+                .bg(pal.menu_bg)
+                .border_1()
+                .border_color(pal.menu_border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    menu_item("mi-open", "打开压缩包...", true).on_click(cx.listener(
+                        |this, _, _, _| {
+                            this.prompt_open_archive();
+                        },
+                    )),
+                )
+                .child(
+                    menu_item("mi-new", "新建压缩包...", true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.open_menu = OpenMenu::None;
+                            this.active_modal = ActiveModal::Compress;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    menu_item("mi-close-arc", "关闭当前压缩包", has_archive).when(
+                        has_archive,
+                        |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.close_current_archive(window, cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(div().my_1().h(px(1.)).bg(pal.menu_border))
+                .child(menu_item("mi-quit", "退出", true).on_click(cx.listener(
+                    |_, _, window, _| {
+                        window.remove_window();
+                    },
+                ))),
+            OpenMenu::Action => v_flex()
+                .id("popup-action")
+                .absolute()
+                .top(px(30.))
+                .right(px(172.))
+                .w(px(176.))
+                .p_1()
+                .rounded(px(6.))
+                .bg(pal.menu_bg)
+                .border_1()
+                .border_color(pal.menu_border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    menu_item("ma-quick", "一键解压到当前目录", has_archive).when(
+                        has_archive,
+                        |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.start_quick_extract_current(cx);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    menu_item("ma-extract-to", "解压到指定文件夹...", has_archive).when(
+                        has_archive,
+                        |d| {
+                            d.on_click(cx.listener(|this, _, _, _| {
+                                this.start_extract_to_picker(false);
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    menu_item("ma-extract-sel", "解压选中项到...", has_selection).when(
+                        has_selection,
+                        |d| {
+                            d.on_click(cx.listener(|this, _, _, _| {
+                                this.start_extract_to_picker(true);
+                            }))
+                        },
+                    ),
+                )
+                .child(div().my_1().h(px(1.)).bg(pal.menu_border))
+                .child(
+                    menu_item("ma-select-all", "全选当前目录", has_archive).when(
+                        has_archive,
+                        |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                this.open_menu = OpenMenu::None;
+                                this.selected_nodes = this.visible_nodes.iter().copied().collect();
+                                cx.notify();
+                            }))
+                        },
+                    ),
+                )
+                .child(
+                    menu_item("ma-tree", "显示/隐藏左侧目录树", true).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.open_menu = OpenMenu::None;
+                            this.config.appearance.show_sidebar_tree =
+                                !this.config.appearance.show_sidebar_tree;
+                            this.persist_config();
+                            cx.notify();
+                        },
+                    )),
+                ),
+            OpenMenu::Encoding => v_flex()
+                .id("popup-encoding")
+                .absolute()
+                .top(px(102.))
+                .left(px(286.))
+                .w(px(196.))
+                .p_1()
+                .rounded(px(6.))
+                .bg(pal.menu_bg)
+                .border_1()
+                .border_color(pal.menu_border)
+                .shadow_md()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(ALL_ENCODINGS.into_iter().map(|enc| {
+                    let active = self.encoding_override == enc;
+                    h_flex()
+                        .id(("menc", enc as usize))
+                        .w_full()
+                        .h(px(28.))
+                        .px_2p5()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if active { pal.accent } else { text_color })
+                        .hover(move |s| s.bg(menu_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_encoding(enc, cx);
+                        }))
+                        .child(encoding_label(enc))
+                        .when(active, |d| {
+                            d.child(Icon::new(IconName::Check).xsmall().text_color(pal.accent))
+                        })
+                })),
+        };
+
+        // Transparent backdrop to dismiss menu on outside click
+        div()
+            .id("menu-dismiss-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.open_menu = OpenMenu::None;
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// Lightweight floating toast notification (bottom-right, auto-dismisses without layout shift).
+    fn render_floating_toast(
+        &self,
+        pal: &SkinPalette,
+        msg: String,
+        is_err: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let accent = if is_err {
+            rgb(0xDC2626).into()
+        } else {
+            pal.accent
+        };
+
+        h_flex()
+            .id("floating-toast")
+            .absolute()
+            .bottom(px(36.))
+            .right(px(14.))
+            .max_w(px(420.))
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(6.))
+            .bg(pal.menu_bg)
+            .border_1()
+            .border_color(if is_err { accent } else { pal.menu_border })
+            .shadow_md()
+            .child(
+                Icon::new(if is_err {
+                    IconName::TriangleAlert
+                } else {
+                    IconName::CircleCheck
+                })
+                .small()
+                .text_color(accent),
+            )
+            .child(div().flex_1().text_xs().text_color(pal.row_text).child(msg))
+            .child(
+                Button::new("dismiss-toast")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toast = None;
+                        cx.notify();
+                    })),
+            )
     }
 }
 
 impl Render for SnapArcView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let use_translucent = self.config.appearance.material == SurfaceMaterial::Acrylic
-            && theme_dwm::supports_hardware_backdrop();
-        let (bg, fg, border, primary, danger) = {
-            let theme = cx.theme();
-            let bg = if use_translucent {
-                theme.background.opacity(0.86)
-            } else {
-                theme.background
-            };
-            (
-                bg,
-                theme.foreground,
-                theme.border,
-                theme.primary,
-                theme.danger,
-            )
-        };
+        let dark = self.effective_dark_mode(cx);
+        let pal = SkinPalette::for_mode(dark);
 
         v_flex()
             .id("snaparc-root")
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .bg(bg)
-            .text_color(fg)
+            .bg(pal.list_bg)
+            .text_color(pal.row_text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if ev.keystroke.key == "escape" && this.active_modal != ActiveModal::None {
-                    this.active_modal = ActiveModal::None;
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    if this.open_menu != OpenMenu::None {
+                        this.open_menu = OpenMenu::None;
+                        cx.notify();
+                    } else if this.active_modal != ActiveModal::None {
+                        this.active_modal = ActiveModal::None;
+                        cx.notify();
+                    }
                 }
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_drop(paths, cx);
             }))
-            .child(self.render_titlebar(window, cx))
-            .child(self.render_toolbar(cx))
-            .when_some(self.toast.clone(), |el, (msg, is_err)| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .items_center()
-                        .justify_between()
-                        .bg(if is_err {
-                            danger.opacity(0.14)
-                        } else {
-                            primary.opacity(0.12)
-                        })
-                        .border_b_1()
-                        .border_color(border)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Icon::new(if is_err {
-                                        IconName::TriangleAlert
-                                    } else {
-                                        IconName::CircleCheck
-                                    })
-                                    .xsmall()
-                                    .text_color(if is_err { danger } else { primary }),
-                                )
-                                .child(div().text_xs().child(msg)),
-                        )
-                        .child(
-                            Button::new("dismiss-toast")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toast = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
+            .child(self.render_header(&pal, window, cx))
             .child(if self.archive.is_some() {
-                self.render_browser(cx).into_any_element()
+                self.render_browser(&pal, cx).into_any_element()
             } else {
-                self.render_welcome(cx).into_any_element()
+                self.render_welcome(&pal, cx).into_any_element()
             })
             .when(self.config.appearance.show_status_bar, |el| {
-                el.child(self.render_status_bar(cx))
+                el.child(self.render_status_bar(&pal))
+            })
+            .when_some(self.toast.clone(), |el, (msg, is_err)| {
+                el.child(self.render_floating_toast(&pal, msg, is_err, cx))
+            })
+            .when(self.open_menu != OpenMenu::None, |el| {
+                el.child(self.render_open_menu(&pal, cx))
             })
             .when_some(self.active_task.clone(), |el, task| {
                 el.child(self.render_progress_overlay(task, cx))

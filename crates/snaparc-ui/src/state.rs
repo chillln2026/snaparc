@@ -89,11 +89,21 @@ pub enum ActiveModal {
     None,
     Settings,
     Compress,
+    About,
     Password {
         archive_path: PathBuf,
         retry: bool,
         for_extract: bool,
     },
+}
+
+/// Active dropdown menu opened from the 360-style header bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMenu {
+    None,
+    File,
+    Action,
+    Encoding,
 }
 
 /// Result returned from a dedicated STA Win32 file/folder picker thread.
@@ -263,7 +273,19 @@ pub fn next_encoding_override(current: EncodingOverride) -> EncodingOverride {
 
 pub fn encoding_label(mode: EncodingOverride) -> &'static str {
     match mode {
-        EncodingOverride::Auto => "自动编码",
+        EncodingOverride::Auto => "自动检测",
+        EncodingOverride::Gb18030 => "GB18030 (简体中文)",
+        EncodingOverride::Utf8 => "UTF-8",
+        EncodingOverride::ShiftJis => "Shift-JIS (日文)",
+        EncodingOverride::Big5 => "Big5 (繁体中文)",
+        EncodingOverride::EucKr => "EUC-KR (韩文)",
+        EncodingOverride::Windows1252 => "CP1252 (西欧)",
+    }
+}
+
+pub fn encoding_short_label(mode: EncodingOverride) -> &'static str {
+    match mode {
+        EncodingOverride::Auto => "自动",
         EncodingOverride::Gb18030 => "GB18030",
         EncodingOverride::Utf8 => "UTF-8",
         EncodingOverride::ShiftJis => "Shift-JIS",
@@ -272,6 +294,16 @@ pub fn encoding_label(mode: EncodingOverride) -> &'static str {
         EncodingOverride::Windows1252 => "CP1252",
     }
 }
+
+pub const ALL_ENCODINGS: [EncodingOverride; 7] = [
+    EncodingOverride::Auto,
+    EncodingOverride::Utf8,
+    EncodingOverride::Gb18030,
+    EncodingOverride::ShiftJis,
+    EncodingOverride::Big5,
+    EncodingOverride::EucKr,
+    EncodingOverride::Windows1252,
+];
 
 pub fn next_sort_field_state(
     current: SortField,

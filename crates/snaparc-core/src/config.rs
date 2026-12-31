@@ -68,7 +68,7 @@ impl Default for AppearanceConfig {
             theme: ThemeMode::System,
             material: SurfaceMaterial::Solid,
             show_status_bar: true,
-            show_sidebar_tree: true,
+            show_sidebar_tree: false,
         }
     }
 }

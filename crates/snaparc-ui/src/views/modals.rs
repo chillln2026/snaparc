@@ -14,6 +14,7 @@ use snaparc_core::{
     ArchiveFormat, CompressionLevel, ConflictPolicy, DoubleClickAction, SmartExtractMode,
     SurfaceMaterial, ThemeMode, format_bytes,
 };
+use snaparc_win::theme_dwm;
 
 impl SnapArcView {
     pub(crate) fn render_progress_overlay(
@@ -115,6 +116,7 @@ impl SnapArcView {
             ActiveModal::None => div().into_any_element(),
             ActiveModal::Settings => self.render_settings_modal(cx).into_any_element(),
             ActiveModal::Compress => self.render_compress_modal(cx).into_any_element(),
+            ActiveModal::About => self.render_about_modal(cx).into_any_element(),
             ActiveModal::Password {
                 archive_path,
                 retry,
@@ -131,6 +133,107 @@ impl SnapArcView {
                 )
                 .into_any_element(),
         }
+    }
+
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("about-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.active_modal = ActiveModal::None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                v_flex()
+                    .id("about-modal-card")
+                    .w(px(430.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("关于 SnapArc v{}", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(
+                                Button::new("about-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = ActiveModal::None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("极速、低内存、单文件原生 Windows 解压缩工具，支持 ZIP / 7z / TAR / GZ / ZST / RAR5。"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(theme.secondary.opacity(0.35))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("常用操作"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 拖入压缩包直接浏览，拖入文件/文件夹新建压缩包"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 双击「.. (上级目录)」或点击「↑」返回上一级"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 按住 Ctrl 单击多选文件，按 Esc 关闭菜单或弹窗"),
+                            ),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("about-ok")
+                                .primary()
+                                .small()
+                                .label("知道了")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_modal = ActiveModal::None;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
     }
 
     fn render_password_modal(
@@ -709,33 +812,35 @@ impl SnapArcView {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().text_xs().child("材质："))
+                                    .child(div().text_xs().child(
+                                        if theme_dwm::supports_hardware_backdrop() {
+                                            "窗口材质："
+                                        } else {
+                                            "材质（Win10 强制纯色防卡顿）："
+                                        },
+                                    ))
                                     .children(
                                         [
-                                            (SurfaceMaterial::Acrylic, "亚克力"),
                                             (SurfaceMaterial::Solid, "纯色"),
+                                            (SurfaceMaterial::Acrylic, "云母/半透明"),
                                         ]
                                         .into_iter()
-                                        .map(
-                                            |(mat, lbl)| {
-                                                let b = Button::new(("mat", mat as usize))
-                                                    .xsmall()
-                                                    .label(lbl);
-                                                let b = if cur_mat == mat {
-                                                    b.primary()
-                                                } else {
-                                                    b.outline()
-                                                };
-                                                b.on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.config.appearance.material = mat;
-                                                        this.apply_material(window);
-                                                        this.persist_config();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                            },
-                                        ),
+                                        .map(|(mat, lbl)| {
+                                            let b = Button::new(("mat", mat as usize))
+                                                .xsmall()
+                                                .label(lbl);
+                                            let b = if cur_mat == mat {
+                                                b.primary()
+                                            } else {
+                                                b.outline()
+                                            };
+                                            b.on_click(cx.listener(move |this, _, window, cx| {
+                                                this.config.appearance.material = mat;
+                                                this.apply_material(window);
+                                                this.persist_config();
+                                                cx.notify();
+                                            }))
+                                        }),
                                     ),
                             ),
                     ),
