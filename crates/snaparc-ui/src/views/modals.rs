@@ -203,22 +203,27 @@ impl SnapArcView {
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("常用操作"),
+                                    .child("快捷键与常用操作"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• 双击文件临时解压并以默认程序预览，双击文件夹进入"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• Backspace 返回上级 · ↑/↓ 选择 · Enter 打开 · 右键呼出菜单"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child("• Ctrl / Shift 多选 · Ctrl+A 全选 · Ctrl+O 打开 · Ctrl+F 搜索 · F5 刷新"),
                             )
                             .child(
                                 div()
                                     .text_color(theme.muted_foreground)
                                     .child("• 拖入压缩包直接浏览，拖入文件/文件夹新建压缩包"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child("• 双击「.. (上级目录)」或点击「↑」返回上一级"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child("• 按住 Ctrl 单击多选文件，按 Esc 关闭菜单或弹窗"),
                             ),
                     )
                     .child(

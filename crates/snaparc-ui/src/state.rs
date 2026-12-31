@@ -132,9 +132,9 @@ pub enum BgMessage {
         open_folder: bool,
         trash_volumes: Vec<PathBuf>,
     },
-    DragPrepared {
-        temp_root: PathBuf,
-        paths: Vec<PathBuf>,
+    PreviewReady {
+        temp_dir: PathBuf,
+        target_file: PathBuf,
     },
     DialogClosed(FileDialogResult),
     Error(String),

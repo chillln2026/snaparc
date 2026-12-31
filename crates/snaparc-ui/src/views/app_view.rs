@@ -38,6 +38,7 @@ pub struct SnapArcView {
     pub(crate) current_dir: u32,
     pub(crate) visible_nodes: Vec<u32>,
     pub(crate) selected_nodes: HashSet<u32>,
+    pub(crate) selection_anchor: Option<u32>,
     pub(crate) sidebar_rows: Vec<SidebarDirRow>,
     pub(crate) expanded_dirs: HashSet<u32>,
     pub(crate) sort_field: SortField,
@@ -51,6 +52,8 @@ pub struct SnapArcView {
     pub(crate) sidebar_scroll: UniformListScrollHandle,
     pub(crate) active_modal: ActiveModal,
     pub(crate) open_menu: OpenMenu,
+    pub(crate) context_menu: Option<(Point<Pixels>, u32)>,
+    pub(crate) preview_temp_dirs: Vec<PathBuf>,
     pub(crate) compress_state: CompressModalState,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) toast: Option<(String, bool)>,
@@ -121,6 +124,7 @@ impl SnapArcView {
             current_dir: 0,
             visible_nodes: Vec::new(),
             selected_nodes: HashSet::new(),
+            selection_anchor: None,
             sidebar_rows: Vec::new(),
             expanded_dirs,
             sort_field: SortField::Name,
@@ -134,6 +138,8 @@ impl SnapArcView {
             sidebar_scroll: UniformListScrollHandle::new(),
             active_modal: ActiveModal::None,
             open_menu: OpenMenu::None,
+            context_menu: None,
+            preview_temp_dirs: Vec::new(),
             compress_state: CompressModalState::default(),
             active_task: None,
             toast: None,
@@ -224,6 +230,8 @@ impl SnapArcView {
         self.current_dir = 0;
         self.visible_nodes.clear();
         self.selected_nodes.clear();
+        self.selection_anchor = None;
+        self.context_menu = None;
         self.sidebar_rows.clear();
         self.expanded_dirs.clear();
         self.expanded_dirs.insert(0);
@@ -242,6 +250,8 @@ impl SnapArcView {
             let p = arc.tree.node(self.current_dir).parent;
             self.current_dir = if p == snaparc_core::NO_NODE { 0 } else { p };
             self.selected_nodes.clear();
+            self.selection_anchor = None;
+            self.context_menu = None;
             self.rebuild_visible_nodes();
             cx.notify();
         }
@@ -262,9 +272,274 @@ impl SnapArcView {
             anc = arc.tree.node(anc).parent;
         }
         self.selected_nodes.clear();
+        self.selection_anchor = None;
+        self.context_menu = None;
         self.rebuild_sidebar();
         self.rebuild_visible_nodes();
         cx.notify();
+    }
+
+    /// Select a single node, range (Shift), or toggle (Ctrl).
+    pub(crate) fn select_node_with_modifiers(
+        &mut self,
+        nid: u32,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if modifiers.shift
+            && let Some(anchor) = self.selection_anchor
+            && let (Some(a_ix), Some(b_ix)) = (
+                self.visible_nodes.iter().position(|&id| id == anchor),
+                self.visible_nodes.iter().position(|&id| id == nid),
+            )
+        {
+            let (lo, hi) = if a_ix <= b_ix {
+                (a_ix, b_ix)
+            } else {
+                (b_ix, a_ix)
+            };
+            if !modifiers.control {
+                self.selected_nodes.clear();
+            }
+            for &id in &self.visible_nodes[lo..=hi] {
+                self.selected_nodes.insert(id);
+            }
+        } else if modifiers.control {
+            if !self.selected_nodes.remove(&nid) {
+                self.selected_nodes.insert(nid);
+            }
+            self.selection_anchor = Some(nid);
+        } else {
+            self.selected_nodes.clear();
+            self.selected_nodes.insert(nid);
+            self.selection_anchor = Some(nid);
+        }
+        cx.notify();
+    }
+
+    /// Move selection up/down via keyboard arrows and scroll row into view.
+    pub(crate) fn move_selection_by(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.visible_nodes.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .selection_anchor
+            .and_then(|id| self.visible_nodes.iter().position(|&x| x == id));
+        let next_idx = match cur_idx {
+            Some(ix) => {
+                if delta < 0 {
+                    ix.saturating_sub(delta.unsigned_abs())
+                } else {
+                    (ix + delta as usize).min(self.visible_nodes.len() - 1)
+                }
+            }
+            None => 0,
+        };
+        let nid = self.visible_nodes[next_idx];
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(nid);
+        self.selection_anchor = Some(nid);
+        let row_offset = usize::from(self.search_query.trim().is_empty());
+        self.list_scroll
+            .scroll_to_item(next_idx + row_offset, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Extract a single file from the archive to a temporary cache directory and open it
+    /// with Windows' default associated application (360-Zip double-click preview workflow).
+    pub(crate) fn preview_single_node(&mut self, nid: u32, cx: &mut Context<Self>) {
+        let Some(ref arc) = self.archive else {
+            return;
+        };
+        let node = *arc.tree.node(nid);
+        if node.is_dir() {
+            self.enter_dir(nid, cx);
+            return;
+        }
+        let indices = arc.tree.collect_archive_indices(&[nid]);
+        if indices.is_empty() {
+            self.show_toast("该条目无可提取的数据".to_string(), true, cx);
+            return;
+        }
+        let parent_id = node.parent;
+        let strip_prefix = if parent_id != 0 && parent_id != snaparc_core::NO_NODE {
+            Some(arc.tree.full_path(parent_id))
+        } else {
+            None
+        };
+        let file_name = arc.tree.name(nid).to_string();
+        let archive_path = arc.path.clone();
+        let password = self.archive_password.clone();
+        let encoding = self.encoding_override;
+        let tx = self.bg_tx.clone();
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+
+        self.active_task = Some(ActiveTask {
+            title: format!("正在准备预览 {file_name}"),
+            cancel,
+            fraction: 0.0,
+            current_item: file_name.clone(),
+            bytes_done: 0,
+            bytes_total: node.unpacked_size,
+            files_done: 0,
+            files_total: 1,
+        });
+        cx.notify();
+
+        std::thread::spawn(move || {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let temp_dir = std::env::temp_dir().join(format!(
+                "snaparc_preview_{}_{}",
+                std::process::id(),
+                nonce
+            ));
+            if let Err(e) = std::fs::create_dir_all(&temp_dir) {
+                tx.send(BgMessage::Error(format!("创建预览临时目录失败：{e}")));
+                return;
+            }
+
+            let req = ExtractRequest {
+                destination: temp_dir.clone(),
+                smart_mode: SmartExtractMode::Direct,
+                conflict_policy: snaparc_core::ConflictPolicy::Overwrite,
+                password,
+                encoding,
+                selected_indices: Some(indices),
+                strip_prefix,
+                io_threads: 1,
+            };
+
+            let engine = ArchiveEngine::new();
+            let bridge = UiProgressBridge { tx: tx.clone() };
+            match engine.extract(&archive_path, &req, &cancel_bg, &bridge) {
+                Ok(_) => {
+                    let direct = temp_dir.join(&file_name);
+                    let target = if direct.is_file() {
+                        Some(direct)
+                    } else {
+                        find_first_file_recursive(&temp_dir)
+                    };
+                    if let Some(target_file) = target {
+                        tx.send(BgMessage::PreviewReady {
+                            temp_dir,
+                            target_file,
+                        });
+                    } else {
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        tx.send(BgMessage::Error("预览提取完成但未找到目标文件".to_string()));
+                    }
+                }
+                Err(SnapError::PasswordRequired) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    tx.send(BgMessage::NeedPassword {
+                        archive_path,
+                        retry: false,
+                    });
+                }
+                Err(SnapError::WrongPassword) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    tx.send(BgMessage::NeedPassword {
+                        archive_path,
+                        retry: true,
+                    });
+                }
+                Err(SnapError::Cancelled) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    tx.send(BgMessage::Error("已取消预览".to_string()));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    tx.send(BgMessage::Error(format!("预览失败：{e}")));
+                }
+            }
+        });
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .password_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .compress_pw_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+
+        if key == "escape" {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.notify();
+            } else if self.open_menu != OpenMenu::None {
+                self.open_menu = OpenMenu::None;
+                cx.notify();
+            } else if self.active_modal != ActiveModal::None {
+                self.active_modal = ActiveModal::None;
+                cx.notify();
+            } else if !self.selected_nodes.is_empty() {
+                self.selected_nodes.clear();
+                self.selection_anchor = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        // Global shortcuts allowed even when search input is focused
+        if ctrl && key.eq_ignore_ascii_case("o") {
+            self.prompt_open_archive();
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("f") && self.archive.is_some() {
+            let fh = self.search_input.read(cx).focus_handle(cx);
+            fh.focus(window, cx);
+            return;
+        }
+
+        // Do not intercept typing/navigation keys while a modal is open or text input has focus
+        if self.active_modal != ActiveModal::None || self.is_text_input_focused(window, cx) {
+            return;
+        }
+
+        if ctrl && key.eq_ignore_ascii_case("a") && self.archive.is_some() {
+            self.selected_nodes = self.visible_nodes.iter().copied().collect();
+            cx.notify();
+            return;
+        }
+
+        match key {
+            "backspace" => self.go_parent_dir(cx),
+            "up" => self.move_selection_by(-1, cx),
+            "down" => self.move_selection_by(1, cx),
+            "enter" => {
+                if self.selected_nodes.len() == 1
+                    && let Some(&nid) = self.selected_nodes.iter().next()
+                {
+                    self.preview_single_node(nid, cx);
+                }
+            }
+            "f5" => {
+                if let Some(ref arc) = self.archive {
+                    let path = arc.path.clone();
+                    let pw = self.archive_password.clone();
+                    self.open_archive_path(path, pw, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn select_encoding(&mut self, mode: EncodingOverride, cx: &mut Context<Self>) {
@@ -336,9 +611,15 @@ impl SnapArcView {
                         let _ = fs_shell::move_to_recycle_bin(&trash_volumes);
                     }
                 }
-                BgMessage::DragPrepared { temp_root, .. } => {
+                BgMessage::PreviewReady {
+                    temp_dir,
+                    target_file,
+                } => {
                     self.active_task = None;
-                    let _ = std::fs::remove_dir_all(temp_root);
+                    self.preview_temp_dirs.push(temp_dir);
+                    if let Err(e) = fs_shell::open_file_with_default_app(&target_file) {
+                        self.show_toast(format!("无法打开预览：{e}"), true, cx);
+                    }
                 }
                 BgMessage::DialogClosed(res) => {
                     self.file_dialog_open = false;
@@ -2164,6 +2445,7 @@ impl SnapArcView {
                                                     format_unix_timestamp(node.modified_unix)
                                                 };
                                                 let ent = entity.clone();
+                                                let ent_ctx = entity.clone();
 
                                                 Some(
                                                     h_flex()
@@ -2179,24 +2461,43 @@ impl SnapArcView {
                                                         .when(!selected, |d| {
                                                             d.hover(move |s| s.bg(p.row_hover))
                                                         })
-                                                        .on_click(move |ev, _, cx| {
-                                                            ent.update(cx, |this, cx| {
-                                                                this.open_menu = OpenMenu::None;
-                                                                if ev.click_count() >= 2 && is_dir {
-                                                                    this.enter_dir(nid, cx);
-                                                                } else if ev.modifiers().control {
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            move |ev, _window, cx| {
+                                                                cx.stop_propagation();
+                                                                ent_ctx.update(cx, |this, cx| {
+                                                                    this.open_menu = OpenMenu::None;
                                                                     if !this
                                                                         .selected_nodes
-                                                                        .remove(&nid)
+                                                                        .contains(&nid)
                                                                     {
+                                                                        this.selected_nodes.clear();
                                                                         this.selected_nodes
                                                                             .insert(nid);
+                                                                        this.selection_anchor =
+                                                                            Some(nid);
                                                                     }
+                                                                    this.context_menu =
+                                                                        Some((ev.position, nid));
                                                                     cx.notify();
+                                                                });
+                                                            },
+                                                        )
+                                                        .on_click(move |ev, window, cx| {
+                                                            ent.update(cx, |this, cx| {
+                                                                this.open_menu = OpenMenu::None;
+                                                                this.context_menu = None;
+                                                                this.focus_handle.focus(window, cx);
+                                                                if ev.click_count() >= 2 {
+                                                                    this.preview_single_node(
+                                                                        nid, cx,
+                                                                    );
                                                                 } else {
-                                                                    this.selected_nodes.clear();
-                                                                    this.selected_nodes.insert(nid);
-                                                                    cx.notify();
+                                                                    this.select_node_with_modifiers(
+                                                                        nid,
+                                                                        ev.modifiers(),
+                                                                        cx,
+                                                                    );
                                                                 }
                                                             });
                                                         })
@@ -2517,6 +2818,140 @@ impl SnapArcView {
             .into_any_element()
     }
 
+    /// Right-click context menu for archive file/folder rows.
+    fn render_context_menu(
+        &self,
+        pal: &SkinPalette,
+        pos: Point<Pixels>,
+        target_nid: u32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(ref arc) = self.archive else {
+            return div().into_any_element();
+        };
+        let is_dir = arc.tree.node(target_nid).is_dir();
+        let rel_path = arc.tree.full_path(target_nid);
+        let sel_count = self.selected_nodes.len();
+        let menu_hover = pal.menu_hover;
+        let text_color = pal.row_text;
+
+        let vp = window.viewport_size();
+        let menu_w = px(184.);
+        let menu_h = px(190.);
+        let x = pos.x.min((vp.width - menu_w - px(8.)).max(px(4.)));
+        let y = pos.y.min((vp.height - menu_h - px(8.)).max(px(4.)));
+
+        let item = |id: &'static str, label: String| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .h(px(28.))
+                .px_3()
+                .items_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(text_color)
+                .hover(move |s| s.bg(menu_hover))
+                .child(label)
+        };
+
+        div()
+            .id("ctx-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("ctx-menu-panel")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(menu_w)
+                    .p_1()
+                    .rounded(px(6.))
+                    .bg(pal.menu_bg)
+                    .border_1()
+                    .border_color(pal.menu_border)
+                    .shadow_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(sel_count <= 1, |el| {
+                        el.child(
+                            item(
+                                "ctx-open",
+                                if is_dir {
+                                    "打开文件夹".to_string()
+                                } else {
+                                    "预览 / 默认程序打开".to_string()
+                                },
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.preview_single_node(target_nid, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        item(
+                            "ctx-extract-sel",
+                            if sel_count > 1 {
+                                format!("解压选中的 {sel_count} 项到...")
+                            } else {
+                                "解压选中项到...".to_string()
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.context_menu = None;
+                            this.start_extract_to_picker(true);
+                        })),
+                    )
+                    .child(
+                        item("ctx-quick-all", "一键解压整个压缩包".to_string()).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.start_quick_extract_current(cx);
+                            }),
+                        ),
+                    )
+                    .child(div().my_1().h(px(1.)).bg(pal.menu_border))
+                    .child(
+                        item("ctx-copy-path", "复制包内路径".to_string()).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.write_to_clipboard(ClipboardItem::new_string(rel_path.clone()));
+                                this.show_toast("已复制包内路径到剪贴板".to_string(), false, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        item("ctx-select-all", "全选 (Ctrl+A)".to_string()).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.selected_nodes = this.visible_nodes.iter().copied().collect();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Lightweight floating toast notification (bottom-right, auto-dismisses without layout shift).
     fn render_floating_toast(
         &self,
@@ -2569,6 +3004,30 @@ impl SnapArcView {
     }
 }
 
+impl Drop for SnapArcView {
+    fn drop(&mut self) {
+        for dir in &self.preview_temp_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn find_first_file_recursive(dir: &std::path::Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_first_file_recursive(&p)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl Render for SnapArcView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.effective_dark_mode(cx);
@@ -2581,16 +3040,8 @@ impl Render for SnapArcView {
             .size_full()
             .bg(pal.list_bg)
             .text_color(pal.row_text)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                if ev.keystroke.key == "escape" {
-                    if this.open_menu != OpenMenu::None {
-                        this.open_menu = OpenMenu::None;
-                        cx.notify();
-                    } else if this.active_modal != ActiveModal::None {
-                        this.active_modal = ActiveModal::None;
-                        cx.notify();
-                    }
-                }
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_drop(paths, cx);
@@ -2609,6 +3060,9 @@ impl Render for SnapArcView {
             })
             .when(self.open_menu != OpenMenu::None, |el| {
                 el.child(self.render_open_menu(&pal, cx))
+            })
+            .when_some(self.context_menu, |el, (pos, nid)| {
+                el.child(self.render_context_menu(&pal, pos, nid, window, cx))
             })
             .when_some(self.active_task.clone(), |el, task| {
                 el.child(self.render_progress_overlay(task, cx))

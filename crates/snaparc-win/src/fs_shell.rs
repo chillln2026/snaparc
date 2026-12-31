@@ -60,6 +60,29 @@ mod imp {
         }
     }
 
+    /// Open a file with its registered Windows default application (used for double-click preview).
+    pub fn open_file_with_default_app(target: &Path) -> SnapResult<()> {
+        let _com = ComGuard::init();
+        let wide = to_wide(target.as_os_str());
+        unsafe {
+            let res = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (res.0 as usize) <= 32 {
+                return Err(SnapError::Backend(format!(
+                    "系统无法直接打开文件：{}",
+                    target.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Open Windows Explorer and select/highlight `target` (or open it directly if it's a directory).
     pub fn open_and_highlight_in_explorer(target: &Path) -> SnapResult<()> {
         let _com = ComGuard::init();
@@ -320,6 +343,10 @@ mod imp {
 
     pub fn current_active_hwnd() -> Option<isize> {
         None
+    }
+
+    pub fn open_file_with_default_app(_target: &Path) -> SnapResult<()> {
+        Ok(())
     }
 
     pub fn open_and_highlight_in_explorer(_target: &Path) -> SnapResult<()> {
