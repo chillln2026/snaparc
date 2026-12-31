@@ -81,8 +81,15 @@ jobs:
           Compress-Archive -Path "$tmp\src\*" -DestinationPath "$tmp\verify.zip" -Force
           $outDir = Join-Path $tmp "out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          & $exe --headless-extract "$tmp\verify.zip" "$outDir"
-          if ($LASTEXITCODE -ne 0) { throw "Release smoke test failed" }
+          # snaparc.exe uses windows_subsystem = "windows", so invoke synchronously via ProcessStartInfo
+          $psi = [System.Diagnostics.ProcessStartInfo]::new((Resolve-Path $exe).Path)
+          $psi.UseShellExecute = $false
+          $psi.ArgumentList.Add("--headless-extract")
+          $psi.ArgumentList.Add("$tmp\verify.zip")
+          $psi.ArgumentList.Add("$outDir")
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $proc.WaitForExit()
+          if ($proc.ExitCode -ne 0) { throw "Release smoke test failed with exit code $($proc.ExitCode)" }
           $content = Get-Content -Path "$outDir\测试包\verify.txt" -Encoding UTF8
           if ($content -ne "SnapArc Release Smoke OK") { throw "Content mismatch: $content" }
 
@@ -103,7 +110,7 @@ jobs:
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
           if ($makensis) {
-            & $makensis "/DAPP_VERSION=$bare" "/DSOURCE_EXE=..\dist\SnapArc-$tag-win64-portable.exe" "/DOUT_FILE=..\dist\SnapArc-$tag-win64-setup.exe" installer\snaparc.nsi
+            & $makensis "/INPUTCHARSET" "UTF8" "/DAPP_VERSION=$bare" "/DSOURCE_EXE=..\dist\SnapArc-$tag-win64-portable.exe" "/DOUT_FILE=..\dist\SnapArc-$tag-win64-setup.exe" installer\snaparc.nsi
             if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
           } else {
             $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
