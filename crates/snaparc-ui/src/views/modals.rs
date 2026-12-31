@@ -269,8 +269,9 @@ impl SnapArcView {
                                             .icon(IconName::File)
                                             .label("添加文件")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let picked =
-                                                    fs_shell::pick_files_for_compress("选择要压缩的文件");
+                                                let picked = fs_shell::pick_files_for_compress(
+                                                    "选择要压缩的文件",
+                                                );
                                                 for p in picked {
                                                     if !this.compress_state.inputs.contains(&p) {
                                                         this.compress_state.inputs.push(p);
@@ -286,9 +287,9 @@ impl SnapArcView {
                                             .icon(IconName::Folder)
                                             .label("添加文件夹")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(dir) =
-                                                    fs_shell::pick_folder_dialog("选择要压缩的文件夹")
-                                                    && !this.compress_state.inputs.contains(&dir)
+                                                if let Some(dir) = fs_shell::pick_folder_dialog(
+                                                    "选择要压缩的文件夹",
+                                                ) && !this.compress_state.inputs.contains(&dir)
                                                 {
                                                     this.compress_state.inputs.push(dir);
                                                 }
@@ -335,27 +336,30 @@ impl SnapArcView {
                                     .text_color(theme.muted_foreground)
                                     .child("压缩格式"),
                             )
-                            .child(h_flex().gap_2().flex_wrap().children(
-                                [
-                                    ArchiveFormat::Zip,
-                                    ArchiveFormat::SevenZ,
-                                    ArchiveFormat::TarZst,
-                                    ArchiveFormat::TarGz,
-                                    ArchiveFormat::Tar,
-                                ]
-                                .into_iter()
-                                .map(|fmt| {
-                                    let active = cur_fmt == fmt;
-                                    let btn = Button::new(("fmt", fmt as usize))
-                                        .small()
-                                        .label(fmt.display_name());
-                                    let btn = if active { btn.primary() } else { btn.outline() };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.compress_state.format = fmt;
-                                        cx.notify();
-                                    }))
-                                }),
-                            )),
+                            .child(
+                                h_flex().gap_2().flex_wrap().children(
+                                    [
+                                        ArchiveFormat::Zip,
+                                        ArchiveFormat::SevenZ,
+                                        ArchiveFormat::TarZst,
+                                        ArchiveFormat::TarGz,
+                                        ArchiveFormat::Tar,
+                                    ]
+                                    .into_iter()
+                                    .map(|fmt| {
+                                        let active = cur_fmt == fmt;
+                                        let btn = Button::new(("fmt", fmt as usize))
+                                            .small()
+                                            .label(fmt.display_name());
+                                        let btn =
+                                            if active { btn.primary() } else { btn.outline() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.compress_state.format = fmt;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
+                            ),
                     )
                     // Compression level
                     .child(
@@ -367,26 +371,28 @@ impl SnapArcView {
                                     .text_color(theme.muted_foreground)
                                     .child("压缩级别"),
                             )
-                            .child(h_flex().gap_2().children(
-                                [
-                                    (CompressionLevel::Store, "仅存储"),
-                                    (CompressionLevel::Fast, "极速"),
-                                    (CompressionLevel::Normal, "标准"),
-                                    (CompressionLevel::Maximum, "极限"),
-                                ]
-                                .into_iter()
-                                .map(|(lvl, lbl)| {
-                                    let active = cur_lvl == lvl;
-                                    let btn = Button::new(("lvl", lvl as usize))
-                                        .small()
-                                        .label(lbl);
-                                    let btn = if active { btn.primary() } else { btn.outline() };
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.compress_state.level = lvl;
-                                        cx.notify();
-                                    }))
-                                }),
-                            )),
+                            .child(
+                                h_flex().gap_2().children(
+                                    [
+                                        (CompressionLevel::Store, "仅存储"),
+                                        (CompressionLevel::Fast, "极速"),
+                                        (CompressionLevel::Normal, "标准"),
+                                        (CompressionLevel::Maximum, "极限"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(lvl, lbl)| {
+                                        let active = cur_lvl == lvl;
+                                        let btn =
+                                            Button::new(("lvl", lvl as usize)).small().label(lbl);
+                                        let btn =
+                                            if active { btn.primary() } else { btn.outline() };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.compress_state.level = lvl;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                ),
+                            ),
                     )
                     // Optional encryption for ZIP / 7z
                     .when(supports_pw, |el| {
@@ -659,9 +665,8 @@ impl SnapArcView {
                                         ]
                                         .into_iter()
                                         .map(|(m, lbl)| {
-                                            let b = Button::new(("th", m as usize))
-                                                .xsmall()
-                                                .label(lbl);
+                                            let b =
+                                                Button::new(("th", m as usize)).xsmall().label(lbl);
                                             let b = if cur_theme == m {
                                                 b.primary()
                                             } else {
@@ -687,21 +692,23 @@ impl SnapArcView {
                                             (SurfaceMaterial::Solid, "纯色"),
                                         ]
                                         .into_iter()
-                                        .map(|(mat, lbl)| {
-                                            let b = Button::new(("mat", mat as usize))
-                                                .xsmall()
-                                                .label(lbl);
-                                            let b = if cur_mat == mat {
-                                                b.primary()
-                                            } else {
-                                                b.outline()
-                                            };
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.config.appearance.material = mat;
-                                                this.persist_config();
-                                                cx.notify();
-                                            }))
-                                        }),
+                                        .map(
+                                            |(mat, lbl)| {
+                                                let b = Button::new(("mat", mat as usize))
+                                                    .xsmall()
+                                                    .label(lbl);
+                                                let b = if cur_mat == mat {
+                                                    b.primary()
+                                                } else {
+                                                    b.outline()
+                                                };
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.appearance.material = mat;
+                                                    this.persist_config();
+                                                    cx.notify();
+                                                }))
+                                            },
+                                        ),
                                     ),
                             ),
                     ),
