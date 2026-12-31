@@ -170,16 +170,17 @@ end;
 
 function PickBestFreshInstallDir: string;
 var
-  SysDrive, Letter: string;
-  Ch: Char;
+  SysDrive, Drives, Letter: string;
+  I: Integer;
   Root, VolName, FsName: string;
   Serial, MaxComp, Flags: DWORD;
   FreeMB, TotalMB: Cardinal;
 begin
   SysDrive := UpperCase(Copy(ExpandConstant('{sd}'), 1, 1));
-  for Ch := 'C' to 'Z' do
+  Drives := 'CDEFGHIJKLMNOPQRSTUVWXYZ';
+  for I := 1 to Length(Drives) do
   begin
-    Letter := Ch;
+    Letter := Copy(Drives, I, 1);
     if Letter = SysDrive then
       Continue;
     Root := Letter + ':\';
