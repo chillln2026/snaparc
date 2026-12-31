@@ -1,19 +1,29 @@
 use sevenz_rust2::encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options};
 use sevenz_rust2::{
     ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod, EntryDecision,
-    Error as SzError, NtTime, Password,
+    Error as SzError, NtTime, Password, SourceReader,
 };
 use snaparc_core::{
-    ArchiveBackend, ArchiveFormat, CancelToken, CompressRequest, CompressionLevel, ConflictState,
-    ExtractRequest, OpenOptions, OpenedArchive, ProgressEvent, SnapError, SnapResult,
-    TaskCallbacks, TaskPhase, VirtualTreeBuilder, collect_compress_inputs, precreate_directories,
-    safe_join, sanitize_archive_path, to_long_path, transform_segments, write_stream_optimized,
+    ArchiveBackend, ArchiveFormat, ArchiveInputItem, CancelToken, CompressRequest,
+    CompressionLevel, ConflictState, ExtractRequest, OpenOptions, OpenedArchive, ProgressEvent,
+    SnapError, SnapResult, TaskCallbacks, TaskPhase, VirtualTreeBuilder, collect_compress_inputs,
+    precreate_directories, safe_join, sanitize_archive_path, to_long_path, transform_segments,
+    write_stream_optimized,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Cap solid block size & file count so solid compression achieves high ratio and full multi-core
+/// LZMA2 throughput while keeping peak memory and random-access extraction overhead strictly bounded.
+const SOLID_BLOCK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const SOLID_BLOCK_MAX_FILES: usize = 512;
+const IO_BUF_SIZE: usize = 256 * 1024;
+const FILE_READ_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SevenZBackend;
@@ -369,79 +379,117 @@ impl ArchiveBackend for SevenZBackend {
             fs::create_dir_all(parent)?;
         }
 
-        let mut writer =
-            ArchiveWriter::create(to_long_path(&request.output_path)).map_err(map_sz_error)?;
+        let out_file = File::create(to_long_path(&request.output_path))?;
+        let buffered = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
+        let mut writer = ArchiveWriter::new(buffered).map_err(map_sz_error)?;
 
         let threads = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(4)
             .clamp(1, 8);
 
-        let mut methods: Vec<EncoderConfiguration> = match request.level {
-            CompressionLevel::Store => vec![EncoderConfiguration::new(EncoderMethod::COPY)],
-            CompressionLevel::Fast => vec![
-                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
-                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                        1,
-                        threads,
-                        16 * 1024 * 1024,
-                    )),
-                ),
-            ],
-            CompressionLevel::Normal => vec![
-                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
-                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                        5,
-                        threads,
-                        32 * 1024 * 1024,
-                    )),
-                ),
-            ],
-            CompressionLevel::Maximum => vec![
-                EncoderConfiguration::new(EncoderMethod::LZMA2).with_options(
-                    EncoderOptions::Lzma2(Lzma2Options::from_level_mt(
-                        9,
-                        threads,
-                        64 * 1024 * 1024,
-                    )),
-                ),
-            ],
-        };
-
-        if let Some(ref pw) = request.password
-            && !pw.is_empty()
-        {
-            methods.push(
-                EncoderConfiguration::new(EncoderMethod::AES256_SHA256).with_options(
-                    EncoderOptions::Aes(AesEncoderOptions::new(Password::from(pw.as_str()))),
-                ),
-            );
+        let has_password = request.password.as_deref().is_some_and(|s| !s.is_empty());
+        if has_password {
             writer.set_encrypt_header(true);
         }
-        writer.set_content_methods(methods);
 
-        let mut bytes_done = 0u64;
-        let mut files_done = 0u64;
-        let mut last_emit = Instant::now();
+        // Set default methods upfront (also ensures encrypted headers work for empty-only archives).
+        writer.set_content_methods(build_block_methods(
+            request.level,
+            total_bytes,
+            threads,
+            request.password.as_deref(),
+        ));
+
+        let mut dirs: Vec<ArchiveInputItem> = Vec::new();
+        let mut empty_files: Vec<ArchiveInputItem> = Vec::new();
+        let mut data_files: Vec<ArchiveInputItem> = Vec::new();
 
         for item in items {
+            if item.is_dir {
+                dirs.push(item);
+            } else if item.size == 0 {
+                empty_files.push(item);
+            } else {
+                data_files.push(item);
+            }
+        }
+
+        // Write directory & zero-byte metadata entries without spawning LZMA2 blocks.
+        for item in dirs {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
+            let mut entry = ArchiveEntry::new_directory(item.archive_path.trim_end_matches('/'));
+            if let Some(mtime) = item.modified
+                && let Ok(nt) = NtTime::try_from(mtime)
+            {
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = nt;
+            }
+            writer
+                .push_archive_entry::<&[u8]>(entry, None)
+                .map_err(map_sz_error)?;
+        }
 
-            if item.is_dir {
-                let mut entry =
-                    ArchiveEntry::new_directory(item.archive_path.trim_end_matches('/'));
-                if let Some(mtime) = item.modified
-                    && let Ok(nt) = NtTime::try_from(mtime)
-                {
-                    entry.has_last_modified_date = true;
-                    entry.last_modified_date = nt;
-                }
-                writer
-                    .push_archive_entry::<&[u8]>(entry, None)
-                    .map_err(map_sz_error)?;
-                continue;
+        let tracker = Rc::new(RefCell::new(CompressProgress {
+            bytes_done: 0,
+            total_bytes,
+            files_done: 0,
+            total_files,
+            last_emit: Instant::now(),
+            callbacks,
+        }));
+
+        for item in empty_files {
+            if cancel.is_cancelled() {
+                return Err(SnapError::Cancelled);
+            }
+            let mut entry = ArchiveEntry::new_file(&item.archive_path);
+            entry.size = 0;
+            if let Some(mtime) = item.modified
+                && let Ok(nt) = NtTime::try_from(mtime)
+            {
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = nt;
+            }
+            writer
+                .push_archive_entry::<&[u8]>(entry, None)
+                .map_err(map_sz_error)?;
+            tracker.borrow_mut().on_file_done(&item.archive_path);
+        }
+
+        // Group files by extension inside solid blocks so similar binaries/text share LZMA2 dictionary.
+        data_files.sort_by(|a, b| {
+            let ea = ext_lower(&a.archive_path);
+            let eb = ext_lower(&b.archive_path);
+            ea.cmp(&eb)
+                .then_with(|| a.archive_path.cmp(&b.archive_path))
+        });
+
+        // Partition sorted files into bounded solid blocks (<= 64 MB or <= 512 files each).
+        let mut block_entries: Vec<ArchiveEntry> = Vec::new();
+        let mut block_readers: Vec<SourceReader<LazyProgressReader<'_>>> = Vec::new();
+        let mut block_bytes: u64 = 0;
+
+        for item in data_files {
+            if cancel.is_cancelled() {
+                return Err(SnapError::Cancelled);
+            }
+            let would_overflow = !block_entries.is_empty()
+                && (block_entries.len() >= SOLID_BLOCK_MAX_FILES
+                    || block_bytes.saturating_add(item.size) > SOLID_BLOCK_MAX_BYTES);
+            if would_overflow {
+                flush_solid_block(
+                    &mut writer,
+                    &mut block_entries,
+                    &mut block_readers,
+                    block_bytes,
+                    request.level,
+                    threads,
+                    request.password.as_deref(),
+                )?;
+                block_bytes = 0;
             }
 
             let mut entry = ArchiveEntry::new_file(&item.archive_path);
@@ -452,74 +500,228 @@ impl ArchiveBackend for SevenZBackend {
                 entry.has_last_modified_date = true;
                 entry.last_modified_date = nt;
             }
-
-            let file = File::open(to_long_path(&item.disk_path))?;
-            let progress_reader = CountingReader {
-                inner: file,
+            let reader = LazyProgressReader {
+                disk_path: to_long_path(&item.disk_path),
+                archive_path: item.archive_path,
+                file: None,
+                finished: false,
                 cancel,
-                bytes_done: &mut bytes_done,
-                total_bytes,
-                files_done,
-                total_files,
-                item_name: &item.archive_path,
-                last_emit: &mut last_emit,
-                callbacks,
+                tracker: Rc::clone(&tracker),
             };
-
-            writer
-                .push_archive_entry(entry, Some(progress_reader))
-                .map_err(map_sz_error)?;
-
-            files_done += 1;
-            callbacks.on_progress(ProgressEvent {
-                phase: TaskPhase::Compressing,
-                bytes_done,
-                bytes_total: total_bytes,
-                files_done,
-                files_total: total_files,
-                current_item: item.archive_path,
-            });
+            block_bytes = block_bytes.saturating_add(item.size);
+            block_entries.push(entry);
+            block_readers.push(SourceReader::new(reader));
         }
 
-        writer.finish().map_err(SnapError::Io)?;
+        if !block_entries.is_empty() {
+            flush_solid_block(
+                &mut writer,
+                &mut block_entries,
+                &mut block_readers,
+                block_bytes,
+                request.level,
+                threads,
+                request.password.as_deref(),
+            )?;
+        }
+
+        let mut buffered_out = writer.finish().map_err(SnapError::Io)?;
+        buffered_out.flush()?;
+
+        let (files_done, bytes_done) = {
+            let t = tracker.borrow();
+            (t.files_done, t.bytes_done)
+        };
+        callbacks.on_progress(ProgressEvent {
+            phase: TaskPhase::Compressing,
+            bytes_done,
+            bytes_total: total_bytes,
+            files_done,
+            files_total: total_files,
+            current_item: String::new(),
+        });
         Ok((files_done, bytes_done))
     }
 }
 
-struct CountingReader<'a, R> {
-    inner: R,
-    cancel: &'a CancelToken,
-    bytes_done: &'a mut u64,
+fn ext_lower(path: &str) -> String {
+    let fname = path.rsplit('/').next().unwrap_or(path);
+    fname
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Build LZMA2 (and optional AES-256) encoder methods tuned to the solid block size so multi-core
+/// encoding saturates CPU cores without wasting dictionary memory on small blocks.
+fn build_block_methods(
+    level: CompressionLevel,
+    block_bytes: u64,
+    threads: u32,
+    password: Option<&str>,
+) -> Vec<EncoderConfiguration> {
+    let mut methods = match level {
+        CompressionLevel::Store => vec![EncoderConfiguration::new(EncoderMethod::COPY)],
+        CompressionLevel::Fast => {
+            let mt_threads = threads.min(6);
+            let opt = if block_bytes >= 2 * 1024 * 1024 && mt_threads > 1 {
+                let chunk =
+                    (block_bytes / u64::from(mt_threads)).clamp(1024 * 1024, 4 * 1024 * 1024);
+                Lzma2Options::from_level_mt(1, mt_threads, chunk)
+            } else {
+                let mut o = Lzma2Options::from_level(1);
+                o.set_dictionary_size(block_bytes.clamp(64 * 1024, 1024 * 1024) as u32);
+                o
+            };
+            vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2)
+                    .with_options(EncoderOptions::Lzma2(opt)),
+            ]
+        }
+        CompressionLevel::Normal => {
+            // Preset 4 uses 4 MB Bt4 dictionary (~45 MB/worker); capping at 4 workers keeps
+            // peak RAM bounded (~140-170 MB) while achieving full multi-core throughput.
+            let mt_threads = threads.min(4);
+            let opt = if block_bytes >= 6 * 1024 * 1024 && mt_threads > 1 {
+                let chunk =
+                    (block_bytes / u64::from(mt_threads)).clamp(4 * 1024 * 1024, 12 * 1024 * 1024);
+                Lzma2Options::from_level_mt(4, mt_threads, chunk)
+            } else {
+                let mut o = Lzma2Options::from_level(4);
+                o.set_dictionary_size(block_bytes.clamp(64 * 1024, 4 * 1024 * 1024) as u32);
+                o
+            };
+            vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2)
+                    .with_options(EncoderOptions::Lzma2(opt)),
+            ]
+        }
+        CompressionLevel::Maximum => {
+            // Preset 7 uses 16 MB Bt4 dictionary; cap at 2 MT workers to avoid excessive RAM spikes.
+            let mt_threads = threads.min(2);
+            let opt = if block_bytes >= 24 * 1024 * 1024 && mt_threads > 1 {
+                let chunk =
+                    (block_bytes / u64::from(mt_threads)).clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
+                Lzma2Options::from_level_mt(7, mt_threads, chunk)
+            } else {
+                let mut o = Lzma2Options::from_level(7);
+                o.set_dictionary_size(block_bytes.clamp(64 * 1024, 16 * 1024 * 1024) as u32);
+                o
+            };
+            vec![
+                EncoderConfiguration::new(EncoderMethod::LZMA2)
+                    .with_options(EncoderOptions::Lzma2(opt)),
+            ]
+        }
+    };
+
+    if let Some(pw) = password
+        && !pw.is_empty()
+    {
+        methods.push(
+            EncoderConfiguration::new(EncoderMethod::AES256_SHA256).with_options(
+                EncoderOptions::Aes(AesEncoderOptions::new(Password::from(pw))),
+            ),
+        );
+    }
+    methods
+}
+
+fn flush_solid_block<W: Write + std::io::Seek>(
+    writer: &mut ArchiveWriter<W>,
+    entries: &mut Vec<ArchiveEntry>,
+    readers: &mut Vec<SourceReader<LazyProgressReader<'_>>>,
+    block_bytes: u64,
+    level: CompressionLevel,
+    threads: u32,
+    password: Option<&str>,
+) -> SnapResult<()> {
+    writer.set_content_methods(build_block_methods(level, block_bytes, threads, password));
+    let batch_entries = std::mem::take(entries);
+    let batch_readers = std::mem::take(readers);
+    writer
+        .push_archive_entries(batch_entries, batch_readers)
+        .map_err(map_sz_error)?;
+    Ok(())
+}
+
+struct CompressProgress<'a> {
+    bytes_done: u64,
     total_bytes: u64,
     files_done: u64,
     total_files: u64,
-    item_name: &'a str,
-    last_emit: &'a mut Instant,
+    last_emit: Instant,
     callbacks: &'a dyn TaskCallbacks,
 }
 
-impl<R: Read> Read for CountingReader<'_, R> {
+impl CompressProgress<'_> {
+    fn on_bytes(&mut self, n: u64, item_name: &str) {
+        self.bytes_done += n;
+        if self.last_emit.elapsed().as_millis() >= 33 {
+            self.last_emit = Instant::now();
+            self.callbacks.on_progress(ProgressEvent {
+                phase: TaskPhase::Compressing,
+                bytes_done: self.bytes_done,
+                bytes_total: self.total_bytes,
+                files_done: self.files_done,
+                files_total: self.total_files,
+                current_item: item_name.to_string(),
+            });
+        }
+    }
+
+    fn on_file_done(&mut self, item_name: &str) {
+        self.files_done += 1;
+        if self.last_emit.elapsed().as_millis() >= 33 || self.files_done == self.total_files {
+            self.last_emit = Instant::now();
+            self.callbacks.on_progress(ProgressEvent {
+                phase: TaskPhase::Compressing,
+                bytes_done: self.bytes_done,
+                bytes_total: self.total_bytes,
+                files_done: self.files_done,
+                files_total: self.total_files,
+                current_item: item_name.to_string(),
+            });
+        }
+    }
+}
+
+/// Lazily opens a source file with a 64 KB `BufReader` on first read and releases the OS handle
+/// immediately upon EOF, keeping active file handles at 1 even across 512-file solid blocks.
+struct LazyProgressReader<'a> {
+    disk_path: PathBuf,
+    archive_path: String,
+    file: Option<BufReader<File>>,
+    finished: bool,
+    cancel: &'a CancelToken,
+    tracker: Rc<RefCell<CompressProgress<'a>>>,
+}
+
+impl Read for LazyProgressReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.finished {
+            return Ok(0);
+        }
         if self.cancel.is_cancelled() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "cancelled",
             ));
         }
-        let n = self.inner.read(buf)?;
+        if self.file.is_none() {
+            let f = File::open(&self.disk_path)?;
+            self.file = Some(BufReader::with_capacity(FILE_READ_BUF_SIZE, f));
+        }
+        let n = self.file.as_mut().unwrap().read(buf)?;
         if n > 0 {
-            *self.bytes_done += n as u64;
-            if self.last_emit.elapsed().as_millis() >= 33 {
-                *self.last_emit = Instant::now();
-                self.callbacks.on_progress(ProgressEvent {
-                    phase: TaskPhase::Compressing,
-                    bytes_done: *self.bytes_done,
-                    bytes_total: self.total_bytes,
-                    files_done: self.files_done,
-                    files_total: self.total_files,
-                    current_item: self.item_name.to_string(),
-                });
-            }
+            self.tracker
+                .borrow_mut()
+                .on_bytes(n as u64, &self.archive_path);
+        } else {
+            self.file = None;
+            self.finished = true;
+            self.tracker.borrow_mut().on_file_done(&self.archive_path);
         }
         Ok(n)
     }
