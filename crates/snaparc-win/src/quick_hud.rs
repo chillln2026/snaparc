@@ -1,7 +1,7 @@
 //! Millisecond cold-start native Win32 + Direct2D/DirectWrite floating Acrylic progress HUD
 //! for One-Click Extraction (`--quick-extract`), plus lightweight native Password & Conflict dialogs.
 //!
-//! Avoids initializing GPUI/DX11 altogether on the fast path:
+//! Avoids initializing the main browser window altogether on the fast path:
 //! - Extractions finishing within `hud_delay_ms` (default 120ms) exit silently with zero window creation.
 //! - Longer extractions reveal a sleek borderless Win10 Acrylic HUD (<15ms startup, <6 MB RAM)
 //!   with taskbar progress (`ITaskbarList3`), smooth speed indicator, and one-click cancel.

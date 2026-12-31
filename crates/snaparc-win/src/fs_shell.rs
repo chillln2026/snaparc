@@ -166,7 +166,7 @@ mod imp {
     }
 
     /// Show native Windows 10 folder picker dialog with an optional modal owner `HWND`.
-    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    /// Can be called from a dedicated STA thread so the main UI loop stays responsive.
     pub fn pick_folder_dialog_with_owner(
         title: &str,
         owner_hwnd: Option<isize>,
@@ -196,7 +196,7 @@ mod imp {
     }
 
     /// Show native Windows 10 open archive file dialog with an optional modal owner `HWND`.
-    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    /// Can be called from a dedicated STA thread so the main UI loop stays responsive.
     pub fn pick_archive_file_dialog_with_owner(
         title: &str,
         owner_hwnd: Option<isize>,
@@ -236,7 +236,7 @@ mod imp {
     }
 
     /// Show native Windows 10 save archive dialog with an optional modal owner `HWND`.
-    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    /// Can be called from a dedicated STA thread so the main UI loop stays responsive.
     pub fn pick_save_archive_dialog_with_owner(
         title: &str,
         default_name: &str,
@@ -293,7 +293,7 @@ mod imp {
     }
 
     /// Show native Windows 10 multi-file picker with an optional modal owner `HWND`.
-    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    /// Can be called from a dedicated STA thread so the main UI loop stays responsive.
     pub fn pick_files_for_compress_with_owner(
         title: &str,
         owner_hwnd: Option<isize>,

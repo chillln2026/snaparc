@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Launch main GPUI browser window (optionally opening an archive).
+    /// Launch main native Win32 + Direct2D browser window (optionally opening an archive).
     OpenGui(Option<PathBuf>),
     /// Millisecond fast-path: Smart Extract to parent folder with 120ms silent HUD threshold.
     QuickExtract(Vec<PathBuf>),

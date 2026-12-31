@@ -13,15 +13,15 @@
 
 ## 核心特性
 
-### 1. 现代极简 Win10 质感（拒绝 Electron / WebView）
-- 主浏览界面基于 **GPUI + GPUI Kit**（Apache-2.0，原生 Win32 + DirectX 11 + DirectWrite），中文排版清晰锐利、拒绝 WebView 高内存开销。
-- 无边框自定义标题栏，支持 **Windows 10 亚克力（Acrylic）** 与 **现代纯色质感** 切换，自动跟随系统深浅色。
-- 支持拖入压缩包浏览、拖入文件/文件夹快速打包、以及基于 Windows 原生 **OLE `DoDragDrop`** 的拖出解压。
+### 1. 现代轻量 Win10 原生质感（拒绝 Electron / WebView）
+- 主浏览界面基于 **纯原生 Win32 + Direct2D + DirectWrite + WIC** 打造，纯事件驱动 `GetMessageW` 消息循环（空闲 0% CPU，常驻内存 ~8 MB，单文件体积 <9 MB），中文排版清晰锐利、拒绝 WebView 高内存开销。
+- 无边框自定义圆角窗口（Win10 `SetWindowRgn` / Win11 原生圆角），内置浅色天蓝渐变与暗色主题切换，自动跟随系统深浅色；支持从压缩包根目录向上切换浏览本地目录。
+- 支持拖入压缩包浏览、拖入文件/文件夹快速打包、双击预览包内文件，以及原生文件/目录对话框与右键菜单操作。
 
 ### 2. 毫秒级「一键解压」与 Win10 一级右键菜单
 - **HKCU 免管理员注册**：直接在 Windows 10 资源管理器一级右键菜单**置顶「一键解压 (SnapArc)」**，无需展开二级菜单、无需 Win11 MSIX 稀疏包，支持软件内一键注册与彻底卸载。
 - **双行为切换**：支持设置双击压缩包默认「打开预览」或「直接一键解压」。
-- **零弹窗极速通道**：`--quick-extract` 跳过主窗口与 DX11 初始化；**120ms 内完成的小包静默落盘退出**；耗时更长时弹出原生 **Win32 + Direct2D/DirectWrite 亚克力悬浮进度条**（冷启动 <15ms，内存 <6MB，同步 Win10 任务栏绿色进度 `ITaskbarList3`）。
+- **零弹窗极速通道**：`--quick-extract` 跳过主窗口初始化；**120ms 内完成的小包静默落盘退出**；耗时更长时弹出原生 **Win32 + Direct2D/DirectWrite 悬浮进度条**（冷启动 <15ms，内存 <6MB，同步 Win10 任务栏绿色进度 `ITaskbarList3`）。
 - **智能解压与防覆盖**：单顶层目录直出当前路径，散落多文件自动创建同名目录（自动剥离 `.tar.gz`/`.tar.zst`/`.part01.rar` 复合后缀），冲突时自动递增编号防覆盖；支持多选文件 Named Pipe 聚合防重叠。
 - **可配置后置动作**：支持“解压后自动打开并高亮目标文件夹”和“解压校验成功后通过现代 `IFileOperation` 将原压缩包（含全部分卷）移入回收站”。
 
@@ -53,7 +53,7 @@ snaparc/
 │   ├── snaparc-rar/         # 独立解耦 RAR 只读模块 (unrar-rs, Cargo feature `rar`)
 │   ├── snaparc-engine/      # Magic Bytes 格式嗅探、单趟 TAR 暂存与统一任务调度
 │   ├── snaparc-win/         # Win10 一级右键菜单、Acrylic/DWM、D2D1 极速悬浮条、回收站、OLE 拖出
-│   └── snaparc-ui/          # GPUI + GPUI Kit 现代极简主界面
+│   └── snaparc-ui/          # 纯原生 Win32 + Direct2D/DirectWrite 轻量主界面
 ├── installer/snaparc.iss    # Inno Setup 6 Windows 10 安装包脚本
 └── .github/workflows/       # 手动/自动触发的 CI 测试与 Release 发布流水线
 ```

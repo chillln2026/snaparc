@@ -1,6 +1,6 @@
 //! Millisecond fast-path execution for One-Click Extraction & Quick Compression.
 //!
-//! Runs directly without initializing GPUI / DX11; shows the native Win32+Direct2D Acrylic HUD
+//! Runs directly without initializing the main browser window; shows the native Win32+Direct2D HUD
 //! only if extraction exceeds `config.quick_extract.hud_delay_ms` (default 120ms).
 
 use snaparc_core::{

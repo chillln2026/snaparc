@@ -173,7 +173,7 @@ jobs:
           - **格式支持**：ZIP（`zlib-rs` SIMD + Rayon 多核并行）、7z（纯 Rust `sevenz-rust2` + 多核 LZMA2 + AES-256）、TAR / TAR.GZ / TAR.ZST / GZ / ZST、RAR4/RAR5 加密与分卷只读浏览解压（独立 Cargo feature 解耦）。
           - **一键解压快速通道**：跳过主窗口初始化，120ms 静默阈值 + 原生 Win32/Direct2D 亚克力悬浮进度条 + 任务栏进度 + 智能解压与防覆盖自动重命名 + 解压后打开目录/移入回收站。
           - **低内存与安全**：48 字节/节点 Flat Arena 虚拟文件树、老旧 ZIP GBK/GB18030 中文乱码自动修复、Zip Slip 路径穿越拦截、`\\?\` 长路径与 Win10 NTFS 写入专项优化。
-          - **现代极简 UI**：基于 GPUI + GPUI Kit 打造无边框自定义标题栏、Win10 Acrylic 亚克力/纯色切换、跟随系统深浅色、拖入打开与原生 OLE 拖出解压。
+          - **原生轻量 UI**：基于纯原生 Win32 + Direct2D/DirectWrite 打造无边框圆角窗口、天蓝浅色/深色主题切换、跟随系统深浅色、压缩包/本地目录无缝浏览与拖入打开打包。
           "@
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
