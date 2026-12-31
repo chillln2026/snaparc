@@ -44,6 +44,10 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
             }
 
             let mut win_opts = TitleBar::window_options();
+            if let Some(ref mut tb) = win_opts.titlebar {
+                tb.title = Some("SnapArc".into());
+            }
+            win_opts.app_id = Some("SnapArc".into());
             win_opts.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(1060.), px(680.)),

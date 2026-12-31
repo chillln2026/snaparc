@@ -54,6 +54,7 @@ pub struct SnapArcView {
     pub(crate) open_menu: OpenMenu,
     pub(crate) context_menu: Option<(Point<Pixels>, u32)>,
     pub(crate) preview_temp_dirs: Vec<PathBuf>,
+    pub(crate) last_window_title: String,
     pub(crate) compress_state: CompressModalState,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) toast: Option<(String, bool)>,
@@ -140,6 +141,7 @@ impl SnapArcView {
             open_menu: OpenMenu::None,
             context_menu: None,
             preview_temp_dirs: Vec::new(),
+            last_window_title: "SnapArc".to_string(),
             compress_state: CompressModalState::default(),
             active_task: None,
             toast: None,
@@ -3030,6 +3032,22 @@ fn find_first_file_recursive(dir: &std::path::Path) -> Option<PathBuf> {
 
 impl Render for SnapArcView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired_title = match &self.archive {
+            Some(arc) => {
+                let name = arc
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("压缩包");
+                format!("{name} - SnapArc")
+            }
+            None => "SnapArc".to_string(),
+        };
+        if self.last_window_title != desired_title {
+            window.set_window_title(&desired_title);
+            self.last_window_title = desired_title;
+        }
+
         let dark = self.effective_dark_mode(cx);
         let pal = SkinPalette::for_mode(dark);
 
