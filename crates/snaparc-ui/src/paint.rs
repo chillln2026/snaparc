@@ -24,13 +24,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
-    ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1HwndRenderTarget,
+    ID2D1PathGeometry, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -48,8 +49,9 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::core::Interface;
 use windows::core::w;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 /// Real SnapArc icon bundled directly into the binary (`assets/icon/snaparc.png`).
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/icon/snaparc.png");
@@ -388,6 +390,7 @@ impl D2dRenderer {
         state: &AppState,
         hover: Option<HitTarget>,
         is_maximized: bool,
+        search_focused: bool,
         layout: &mut UiLayout,
     ) {
         let Some(rt) = self.ensure_target(hwnd) else {
@@ -407,9 +410,56 @@ impl D2dRenderer {
 
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&pal.list_bg));
 
-            self.draw_header(&rt, &pal, state, hover, is_maximized, w, layout);
+            let clip_rr = D2D1_ROUNDED_RECT {
+                rect: rect(0.5, 0.5, w - 0.5, h - 0.5),
+                radiusX: WINDOW_RADIUS,
+                radiusY: WINDOW_RADIUS,
+            };
+
+            let use_d2d_round_mask =
+                !is_maximized && snaparc_win::theme_dwm::windows_build_number() < 22000;
+            let mut pushed_round_layer = false;
+            if use_d2d_round_mask {
+                let clear_transparent = D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                };
+                rt.Clear(Some(&clear_transparent));
+                if let Ok(rgeo) = self.d2d.CreateRoundedRectangleGeometry(&clip_rr)
+                    && let Ok(mask_geo) = rgeo.cast::<ID2D1Geometry>()
+                {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: rect(0.0, 0.0, w, h),
+                        geometricMask: std::mem::ManuallyDrop::new(Some(mask_geo)),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    rt.PushLayer(&params, None);
+                    // Drop the COM reference now that PushLayer has AddRef'd it internally.
+                    let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+                    pushed_round_layer = true;
+                }
+                fill_rect(&rt, rect(0.0, 0.0, w, h), pal.list_bg);
+            } else {
+                rt.Clear(Some(&pal.list_bg));
+            }
+
+            self.draw_header(
+                &rt,
+                &pal,
+                state,
+                hover,
+                is_maximized,
+                search_focused,
+                w,
+                layout,
+            );
 
             let status_h = if state.config.appearance.show_status_bar {
                 STATUS_H
@@ -439,14 +489,13 @@ impl D2dRenderer {
                 self.draw_active_modal(&rt, &pal, state, hover, w, h, layout);
             }
 
-            // Smooth anti-aliased outer rounded border when windowed (pairs with Win10 SetWindowRgn / Win11 DWM)
+            if pushed_round_layer {
+                rt.PopLayer();
+            }
+
+            // Crisp 8-bit anti-aliased outer rounded border when windowed
             if !is_maximized && let Ok(br) = rt.CreateSolidColorBrush(&pal.window_border, None) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect(0.5, 0.5, w - 0.5, h - 0.5),
-                    radiusX: WINDOW_RADIUS,
-                    radiusY: WINDOW_RADIUS,
-                };
-                rt.DrawRoundedRectangle(&rr, &br, 1.0, None);
+                rt.DrawRoundedRectangle(&clip_rr, &br, 1.0, None);
             }
 
             if rt.EndDraw(None, None).is_err() {
@@ -464,6 +513,7 @@ impl D2dRenderer {
         state: &AppState,
         hover: Option<HitTarget>,
         is_maximized: bool,
+        search_focused: bool,
         w: f32,
         layout: &mut UiLayout,
     ) {
@@ -478,7 +528,7 @@ impl D2dRenderer {
 
         self.draw_title_row(rt, pal, state, hover, is_maximized, w, layout);
         self.draw_big_toolbar(rt, pal, state, hover, w, layout);
-        self.draw_address_row(rt, pal, state, hover, w, layout);
+        self.draw_address_row(rt, pal, state, hover, search_focused, w, layout);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -534,12 +584,18 @@ impl D2dRenderer {
             draw_text(rt, &self.fmt_xs_center, lbl, r, pal.header_text);
         }
 
-        // Theme switch button (Moon / Sun)
+        // Theme switch button (Sleek Moon / Sun)
         layout.push(theme_r, HitTarget::ToggleTheme);
-        if hover == Some(HitTarget::ToggleTheme) {
+        let theme_hovered = hover == Some(HitTarget::ToggleTheme);
+        if theme_hovered {
             fill_rrect(rt, theme_r, 4.0, pal.header_hover);
         }
-        self.draw_theme_icon(rt, theme_r, pal.dark, pal.header_text);
+        let theme_fg = if theme_hovered {
+            pal.header_text
+        } else {
+            pal.header_muted
+        };
+        self.draw_theme_icon(rt, theme_r, pal.dark, theme_fg);
 
         // Caption Minimize
         layout.push(min_r, HitTarget::WinMinimize);
@@ -594,8 +650,8 @@ impl D2dRenderer {
         };
         let cx = (close_r.left + close_r.right) * 0.5;
         let cy = (close_r.top + close_r.bottom) * 0.5;
-        draw_line(rt, cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, close_fg, 1.25);
-        draw_line(rt, cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, close_fg, 1.25);
+        self.draw_styled_line(rt, cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, close_fg, 1.2);
+        self.draw_styled_line(rt, cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, close_fg, 1.2);
     }
 
     fn draw_big_toolbar(
@@ -637,13 +693,24 @@ impl D2dRenderer {
             if enabled {
                 layout.push(r, target);
                 if hover == Some(target) {
-                    fill_rrect(rt, r, 6.0, pal.header_hover);
+                    fill_rrect(rt, r, 7.0, pal.header_hover);
+                    stroke_rrect(
+                        rt,
+                        rect(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5),
+                        7.0,
+                        if pal.dark {
+                            rgba(0xFFFFFF, 0.14)
+                        } else {
+                            rgba(0xFFFFFF, 0.85)
+                        },
+                        1.0,
+                    );
                 }
             }
-            let icon_color = if enabled {
-                pal.toolbar_icon
+            let (icon_top, icon_bot) = if enabled {
+                (pal.toolbar_icon_top, pal.toolbar_icon_bottom)
             } else {
-                pal.toolbar_icon_disabled
+                (pal.toolbar_icon_disabled, pal.toolbar_icon_disabled)
             };
             let label_color = if enabled {
                 pal.header_text
@@ -652,7 +719,7 @@ impl D2dRenderer {
             };
             let icon_cx = x + btn_w * 0.5;
             let icon_cy = y_top + 22.0;
-            self.draw_toolbar_icon(rt, icon_idx, icon_cx, icon_cy, icon_color, pal.header_top);
+            self.draw_toolbar_icon(rt, icon_idx, icon_cx, icon_cy, icon_top, icon_bot);
             draw_text(
                 rt,
                 &self.fmt_xs_center,
@@ -663,15 +730,16 @@ impl D2dRenderer {
             x += btn_w + 6.0;
         }
 
-        // Right subtle pill badge (`ZIP · UTF-8`) when an archive is open
+        // Right refined capsule badge (`ZIP · UTF-8`) when an archive is open
         if let Some(ref arc) = state.archive {
             let badge_w = if arc.tree.has_encrypted() {
-                112.0
+                114.0
             } else {
                 96.0
             };
-            let badge_r = rect(w - badge_w - 14.0, TITLE_H + 22.0, w - 14.0, TITLE_H + 48.0);
-            fill_rrect(rt, badge_r, 6.0, pal.header_hover);
+            let badge_r = rect(w - badge_w - 14.0, TITLE_H + 23.0, w - 14.0, TITLE_H + 47.0);
+            fill_rrect(rt, badge_r, 12.0, pal.badge_bg);
+            stroke_rrect(rt, badge_r, 12.0, pal.badge_border, 1.0);
             let txt = if arc.tree.has_encrypted() {
                 format!(
                     "{} · {} 🔒",
@@ -685,12 +753,14 @@ impl D2dRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_address_row(
         &self,
         rt: &ID2D1HwndRenderTarget,
         pal: &Palette,
         state: &AppState,
         hover: Option<HitTarget>,
+        search_focused: bool,
         w: f32,
         layout: &mut UiLayout,
     ) {
@@ -754,9 +824,28 @@ impl D2dRenderer {
         // Right white Search Box (210 DIP wide)
         let search_w = 210.0;
         let search_r = rect(w - search_w - 10.0, y, w - 10.0, y + row_h);
-        fill_rrect(rt, search_r, 4.0, pal.addr_bg);
-        stroke_rrect(rt, search_r, 4.0, pal.addr_border, 1.0);
-        self.draw_search_icon(rt, search_r.left + 13.0, y + row_h * 0.5, pal.row_muted);
+        fill_rrect(rt, search_r, 5.0, pal.addr_bg);
+        stroke_rrect(
+            rt,
+            search_r,
+            5.0,
+            if search_focused {
+                pal.accent
+            } else {
+                pal.addr_border
+            },
+            if search_focused { 1.3 } else { 1.0 },
+        );
+        self.draw_search_icon(
+            rt,
+            search_r.left + 13.0,
+            y + row_h * 0.5,
+            if search_focused {
+                pal.accent
+            } else {
+                pal.row_muted
+            },
+        );
 
         let has_query = !state.search_query.is_empty();
         let edit_right = if has_query {
@@ -772,7 +861,7 @@ impl D2dRenderer {
             }
             let cx = (clr_r.left + clr_r.right) * 0.5;
             let cy = (clr_r.top + clr_r.bottom) * 0.5;
-            draw_line(
+            self.draw_styled_line(
                 rt,
                 cx - 3.5,
                 cy - 3.5,
@@ -781,7 +870,7 @@ impl D2dRenderer {
                 pal.row_muted,
                 1.2,
             );
-            draw_line(
+            self.draw_styled_line(
                 rt,
                 cx + 3.5,
                 cy - 3.5,
@@ -796,15 +885,15 @@ impl D2dRenderer {
         };
         layout.search_edit_rect = Some(rect(
             search_r.left + 24.0,
-            y + 5.0,
+            y + 4.5,
             edit_right,
             y + row_h - 4.0,
         ));
 
         // Center crisp white address box
         let addr_r = rect(104.0, y, (search_r.left - 8.0).max(180.0), y + row_h);
-        fill_rrect(rt, addr_r, 4.0, pal.addr_bg);
-        stroke_rrect(rt, addr_r, 4.0, pal.addr_border, 1.0);
+        fill_rrect(rt, addr_r, 5.0, pal.addr_bg);
+        stroke_rrect(rt, addr_r, 5.0, pal.addr_border, 1.0);
 
         // Leading icon inside address box: real SnapArc logo for archives, yellow folder for local dir
         if in_local {
@@ -819,20 +908,47 @@ impl D2dRenderer {
 
         // Right encoding quick selector inside address bar (archive mode only)
         let text_right = if in_archive {
-            let enc_lbl = format!("{} ▾", encoding_short_label(state.encoding_override));
-            let enc_w = if enc_lbl.len() > 8 { 76.0 } else { 58.0 };
+            let enc_lbl = encoding_short_label(state.encoding_override);
+            let enc_w = if enc_lbl.len() > 6 { 76.0 } else { 58.0 };
             let enc_r = rect(
                 addr_r.right - enc_w - 4.0,
                 y + 3.0,
                 addr_r.right - 4.0,
                 y + row_h - 3.0,
             );
+            // Subtle vertical hairline before encoding selector
+            draw_vline(
+                rt,
+                enc_r.left - 3.5,
+                y + 6.0,
+                y + row_h - 6.0,
+                pal.table_header_sep,
+            );
             layout.push(enc_r, HitTarget::AddrEncoding);
             if hover == Some(HitTarget::AddrEncoding) {
-                fill_rrect(rt, enc_r, 3.0, pal.row_hover);
+                fill_rrect(rt, enc_r, 3.5, pal.row_hover);
             }
-            draw_text(rt, &self.fmt_xs_center, &enc_lbl, enc_r, pal.row_muted);
-            enc_r.left - 6.0
+            draw_text(
+                rt,
+                &self.fmt_xs_center,
+                enc_lbl,
+                rect(
+                    enc_r.left + 2.0,
+                    enc_r.top,
+                    enc_r.right - 12.0,
+                    enc_r.bottom,
+                ),
+                pal.row_muted,
+            );
+            // Crisp vector down-chevron
+            self.draw_chevron(
+                rt,
+                enc_r.right - 8.5,
+                (enc_r.top + enc_r.bottom) * 0.5 + 0.5,
+                false,
+                pal.row_muted,
+            );
+            enc_r.left - 8.0
         } else {
             addr_r.right - 8.0
         };
@@ -1144,33 +1260,48 @@ impl D2dRenderer {
             if hover == Some(target) {
                 fill_rect(rt, r, pal.row_hover);
             }
-            let lbl = if state.sort_field == field {
-                if state.sort_asc {
-                    format!("{title} ▲")
-                } else {
-                    format!("{title} ▼")
-                }
-            } else {
-                title.to_string()
-            };
+            let is_sorted = state.sort_field == field;
             let fmt = if right_align {
                 &self.fmt_xs_right
             } else {
                 &self.fmt_xs
             };
+            let text_right = if is_sorted && right_align {
+                r.right - 22.0
+            } else {
+                r.right - 10.0
+            };
             draw_text(
                 rt,
                 fmt,
-                &lbl,
-                rect(r.left + 10.0, r.top, r.right - 10.0, r.bottom),
-                pal.table_header_text,
+                title,
+                rect(r.left + 10.0, r.top, text_right, r.bottom),
+                if is_sorted {
+                    pal.row_text
+                } else {
+                    pal.table_header_text
+                },
             );
+            if is_sorted {
+                let chev_x = if right_align {
+                    r.right - 13.0
+                } else {
+                    r.left + 14.0 + estimate_text_w(title) + 4.0
+                };
+                self.draw_chevron(
+                    rt,
+                    chev_x,
+                    (r.top + r.bottom) * 0.5,
+                    state.sort_asc,
+                    pal.accent,
+                );
+            }
             if draw_sep {
                 draw_vline(
                     rt,
                     r.right - 0.5,
-                    r.top + 4.0,
-                    r.bottom - 4.0,
+                    r.top + 5.0,
+                    r.bottom - 5.0,
                     pal.table_header_sep,
                 );
             }
@@ -1294,11 +1425,17 @@ impl D2dRenderer {
         for row_ix in first_row..last_row {
             let ry = body_top + row_ix as f32 * ROW_H - scroll_y;
             let row_rect = rect(table_left + 1.0, ry, row_right, ry + ROW_H);
+            let row_pill = rect(
+                table_left + 4.0,
+                ry + 1.0,
+                row_right - 4.0,
+                ry + ROW_H - 1.0,
+            );
 
             if show_parent_row && row_ix == 0 {
                 layout.push(row_rect, HitTarget::RowParent);
                 if hover == Some(HitTarget::RowParent) {
-                    fill_rect(rt, row_rect, pal.row_hover);
+                    fill_rrect(rt, row_pill, 4.0, pal.row_hover);
                 }
                 self.draw_yellow_folder(rt, pal, table_left + 12.0, ry + 5.0, 16.0);
                 draw_text(
@@ -1329,20 +1466,21 @@ impl D2dRenderer {
 
                 let selected = state.selected_nodes.contains(&nid);
                 if selected {
-                    fill_rect(rt, row_rect, pal.row_selected);
-                    stroke_rect(
+                    fill_rrect(rt, row_pill, 4.0, pal.row_selected);
+                    stroke_rrect(
                         rt,
                         rect(
-                            row_rect.left + 0.5,
-                            row_rect.top + 0.5,
-                            row_rect.right - 0.5,
-                            row_rect.bottom - 0.5,
+                            row_pill.left + 0.5,
+                            row_pill.top + 0.5,
+                            row_pill.right - 0.5,
+                            row_pill.bottom - 0.5,
                         ),
+                        4.0,
                         pal.row_selected_border,
                         1.0,
                     );
                 } else if hover == Some(target) {
-                    fill_rect(rt, row_rect, pal.row_hover);
+                    fill_rrect(rt, row_pill, 4.0, pal.row_hover);
                 }
 
                 let node = *arc.tree.node(nid);
@@ -1419,20 +1557,21 @@ impl D2dRenderer {
 
                 let selected = state.selected_local.contains(&data_ix);
                 if selected {
-                    fill_rect(rt, row_rect, pal.row_selected);
-                    stroke_rect(
+                    fill_rrect(rt, row_pill, 4.0, pal.row_selected);
+                    stroke_rrect(
                         rt,
                         rect(
-                            row_rect.left + 0.5,
-                            row_rect.top + 0.5,
-                            row_rect.right - 0.5,
-                            row_rect.bottom - 0.5,
+                            row_pill.left + 0.5,
+                            row_pill.top + 0.5,
+                            row_pill.right - 0.5,
+                            row_pill.bottom - 0.5,
                         ),
+                        4.0,
                         pal.row_selected_border,
                         1.0,
                     );
                 } else if hover == Some(target) {
-                    fill_rect(rt, row_rect, pal.row_hover);
+                    fill_rrect(rt, row_pill, 4.0, pal.row_hover);
                 }
 
                 if entry.is_dir {
@@ -1631,43 +1770,53 @@ impl D2dRenderer {
         fill_rect(rt, rect(0.0, top, w, h), pal.status_bg);
         draw_hline(rt, 0.0, w, top + 0.5, pal.status_border);
 
-        let text = if let Some(ref arc) = state.archive {
+        let (left_text, right_text) = if let Some(ref arc) = state.archive {
             let ratio = if arc.tree.total_unpacked_bytes() > 0 {
                 (arc.file_size as f64 / arc.tree.total_unpacked_bytes() as f64) * 100.0
             } else {
                 100.0
             };
-            let mut s = format!(
-                "大小: {}   共 {} 个文件 和 {} 个文件夹   压缩率 {:.1}%",
+            let left = format!(
+                "大小: {}   ·   共 {} 个文件，{} 个文件夹   ·   压缩率 {:.1}%",
                 format_bytes(arc.file_size),
                 arc.tree.total_files(),
                 arc.tree.total_dirs(),
                 ratio,
             );
-            if !state.selected_nodes.is_empty() {
-                s.push_str(&format!("   已选 {} 项", state.selected_nodes.len()));
-            }
-            s
-        } else if state.local_dir.is_some() {
-            if state.selected_local.is_empty() {
-                format!("您正在浏览文件夹   共 {} 项", state.local_entries.len())
+            let right = if !state.selected_nodes.is_empty() {
+                format!("已选 {} 项", state.selected_nodes.len())
             } else {
-                format!(
-                    "您正在浏览文件夹   共 {} 项   已选 {} 项",
-                    state.local_entries.len(),
-                    state.selected_local.len()
-                )
-            }
+                "双击预览 · 右键更多操作".to_string()
+            };
+            (left, right)
+        } else if state.local_dir.is_some() {
+            let left = format!("浏览本地目录   ·   共 {} 项", state.local_entries.len());
+            let right = if !state.selected_local.is_empty() {
+                format!("已选 {} 项", state.selected_local.len())
+            } else {
+                "双击打开 · 选中可添加压缩".to_string()
+            };
+            (left, right)
         } else {
-            "就绪 · 支持 ZIP / 7z / TAR / GZ / ZST / RAR5".to_string()
+            (
+                "就绪 · 支持 ZIP / 7z / TAR / GZ / ZST / RAR5".to_string(),
+                "拖入压缩包浏览或拖入文件打包".to_string(),
+            )
         };
 
         draw_text(
             rt,
             &self.fmt_xs,
-            &text,
-            rect(12.0, top, w - 12.0, h),
+            &left_text,
+            rect(14.0, top, (w - 190.0).max(160.0), h),
             pal.status_text,
+        );
+        draw_text(
+            rt,
+            &self.fmt_xs_right,
+            &right_text,
+            rect((w - 190.0).max(160.0), top, w - 14.0, h),
+            pal.row_muted,
         );
     }
 
@@ -2812,56 +2961,83 @@ impl D2dRenderer {
         y: f32,
         s: f32,
     ) {
-        let tab = rect(x + s * 0.06, y + s * 0.12, x + s * 0.48, y + s * 0.36);
-        let body = rect(x + s * 0.06, y + s * 0.26, x + s * 0.94, y + s * 0.88);
-        fill_rrect(rt, tab, 1.5, pal.folder_border);
-        fill_rrect(rt, body, 2.0, pal.folder_yellow);
-        stroke_rrect(rt, body, 2.0, pal.folder_border, 1.0);
+        let back_tab = rect(x + s * 0.05, y + s * 0.11, x + s * 0.46, y + s * 0.36);
+        let back_plate = rect(x + s * 0.05, y + s * 0.21, x + s * 0.94, y + s * 0.45);
+        let body = rect(x + s * 0.05, y + s * 0.28, x + s * 0.95, y + s * 0.89);
+        fill_rrect(rt, back_tab, 1.8, pal.folder_border);
+        fill_rrect(rt, back_plate, 1.8, pal.folder_border);
+        fill_vgradient_rrect(rt, body, 2.2, pal.folder_top, pal.folder_bottom);
+        // Subtle crisp top sheen inside front flap
+        draw_hline(
+            rt,
+            body.left + 1.5,
+            body.right - 1.5,
+            body.top + 1.0,
+            rgba(0xFFFFFF, 0.55),
+        );
+        stroke_rrect(rt, body, 2.2, pal.folder_border, 0.9);
     }
 
     fn draw_file_doc_icon(&self, rt: &ID2D1HwndRenderTarget, x: f32, y: f32, color: D2D1_COLOR_F) {
-        let r = rect(x + 1.0, y + 0.5, x + 13.0, y + 15.5);
-        fill_rrect(rt, r, 1.8, color);
+        let l = x + 1.0;
+        let t = y + 0.5;
+        let r = x + 13.0;
+        let b = y + 15.5;
+        let fold = 3.6;
+
+        // Dog-eared document silhouette
+        unsafe {
+            if let Ok(geo) = self.d2d.CreatePathGeometry()
+                && let Ok(sink) = geo.Open()
+            {
+                sink.BeginFigure(Vector2 { X: l + 1.5, Y: t }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(Vector2 { X: r - fold, Y: t });
+                sink.AddLine(Vector2 { X: r, Y: t + fold });
+                sink.AddLine(Vector2 { X: r, Y: b - 1.5 });
+                sink.AddLine(Vector2 { X: r - 1.5, Y: b });
+                sink.AddLine(Vector2 { X: l + 1.5, Y: b });
+                sink.AddLine(Vector2 { X: l, Y: b - 1.5 });
+                sink.AddLine(Vector2 { X: l, Y: t + 1.5 });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                if let Ok(br) = rt.CreateSolidColorBrush(&color, None) {
+                    rt.FillGeometry(&geo, &br, None);
+                }
+            }
+            // Folded corner triangle highlight
+            if let Ok(fgeo) = self.d2d.CreatePathGeometry()
+                && let Ok(fsink) = fgeo.Open()
+            {
+                fsink.BeginFigure(Vector2 { X: r - fold, Y: t }, D2D1_FIGURE_BEGIN_FILLED);
+                fsink.AddLine(Vector2 { X: r, Y: t + fold });
+                fsink.AddLine(Vector2 {
+                    X: r - fold,
+                    Y: t + fold,
+                });
+                fsink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = fsink.Close();
+                if let Ok(br) = rt.CreateSolidColorBrush(&rgba(0xFFFFFF, 0.40), None) {
+                    rt.FillGeometry(&fgeo, &br, None);
+                }
+            }
+        }
+
         // Subtle white paper lines inside
-        let line_col = rgba(0xFFFFFF, 0.82);
-        draw_line(
-            rt,
-            r.left + 3.0,
-            r.top + 6.0,
-            r.right - 3.0,
-            r.top + 6.0,
-            line_col,
-            1.1,
-        );
-        draw_line(
-            rt,
-            r.left + 3.0,
-            r.top + 9.0,
-            r.right - 3.0,
-            r.top + 9.0,
-            line_col,
-            1.1,
-        );
-        draw_line(
-            rt,
-            r.left + 3.0,
-            r.top + 12.0,
-            r.right - 5.0,
-            r.top + 12.0,
-            line_col,
-            1.1,
-        );
+        let line_col = rgba(0xFFFFFF, 0.85);
+        self.draw_styled_line(rt, l + 2.8, t + 6.8, r - 2.8, t + 6.8, line_col, 1.1);
+        self.draw_styled_line(rt, l + 2.8, t + 9.6, r - 2.8, t + 9.6, line_col, 1.1);
+        self.draw_styled_line(rt, l + 2.8, t + 12.4, r - 4.8, t + 12.4, line_col, 1.1);
     }
 
-    /// Large solid sky-blue vector toolbar icons with crisp white cutouts.
+    /// Large sky-blue gradient vector toolbar icons with crisp white rounded-cap cutouts.
     fn draw_toolbar_icon(
         &self,
         rt: &ID2D1HwndRenderTarget,
         idx: u8,
         cx: f32,
         cy: f32,
-        color: D2D1_COLOR_F,
-        _bg: D2D1_COLOR_F,
+        top_col: D2D1_COLOR_F,
+        bot_col: D2D1_COLOR_F,
     ) {
         let white = D2D1_COLOR_F {
             r: 1.0,
@@ -2870,123 +3046,163 @@ impl D2dRenderer {
             a: 0.96,
         };
         match idx {
-            // 0: 添加 (solid blue folder + white '+')
+            // 0: 添加 (gradient blue folder + crisp white '+')
             0 => {
                 fill_rrect(
                     rt,
                     rect(cx - 13.0, cy - 11.0, cx - 2.0, cy - 4.0),
                     2.5,
-                    color,
+                    top_col,
                 );
-                fill_rrect(
+                fill_vgradient_rrect(
                     rt,
                     rect(cx - 13.0, cy - 7.5, cx + 13.0, cy + 11.0),
-                    3.0,
-                    color,
+                    3.2,
+                    top_col,
+                    bot_col,
                 );
-                draw_line(rt, cx, cy - 2.5, cx, cy + 6.5, white, 2.4);
-                draw_line(rt, cx - 4.5, cy + 2.0, cx + 4.5, cy + 2.0, white, 2.4);
+                self.draw_styled_line(rt, cx, cy - 2.5, cx, cy + 6.5, white, 2.4);
+                self.draw_styled_line(rt, cx - 4.5, cy + 2.0, cx + 4.5, cy + 2.0, white, 2.4);
             }
-            // 1: 解压到 (solid blue folder + white '↑')
+            // 1: 解压到 (gradient blue folder + crisp white '↑')
             1 => {
                 fill_rrect(
                     rt,
                     rect(cx - 13.0, cy - 11.0, cx - 2.0, cy - 4.0),
                     2.5,
-                    color,
+                    top_col,
                 );
-                fill_rrect(
+                fill_vgradient_rrect(
                     rt,
                     rect(cx - 13.0, cy - 7.5, cx + 13.0, cy + 11.0),
-                    3.0,
-                    color,
+                    3.2,
+                    top_col,
+                    bot_col,
                 );
-                draw_line(rt, cx, cy - 3.0, cx, cy + 6.5, white, 2.3);
-                draw_line(rt, cx - 4.5, cy + 1.5, cx, cy - 3.2, white, 2.3);
-                draw_line(rt, cx + 4.5, cy + 1.5, cx, cy - 3.2, white, 2.3);
+                self.draw_styled_line(rt, cx, cy - 2.8, cx, cy + 6.5, white, 2.3);
+                self.draw_styled_line(rt, cx - 4.4, cy + 1.5, cx, cy - 3.0, white, 2.3);
+                self.draw_styled_line(rt, cx + 4.4, cy + 1.5, cx, cy - 3.0, white, 2.3);
             }
-            // 2: 一键解压 (solid rounded archive box + crisp white top slot & handle)
+            // 2: 一键解压 (gradient rounded archive box + crisp white top slot & handle)
             2 => {
-                fill_rrect(
+                fill_vgradient_rrect(
                     rt,
                     rect(cx - 12.0, cy - 10.5, cx + 12.0, cy + 10.5),
-                    3.5,
-                    color,
+                    3.8,
+                    top_col,
+                    bot_col,
                 );
-                fill_rrect(rt, rect(cx - 9.0, cy - 4.5, cx + 9.0, cy - 2.0), 1.0, white);
-                fill_rrect(rt, rect(cx - 4.5, cy + 2.5, cx + 4.5, cy + 5.0), 1.0, white);
+                fill_rrect(rt, rect(cx - 9.0, cy - 4.5, cx + 9.0, cy - 2.0), 1.2, white);
+                fill_rrect(rt, rect(cx - 4.5, cy + 2.5, cx + 4.5, cy + 5.0), 1.2, white);
             }
-            // 3: 打开 (open blue folder)
+            // 3: 打开 (open layered gradient blue folder)
             3 => {
                 fill_rrect(
                     rt,
                     rect(cx - 12.5, cy - 10.5, cx - 2.0, cy - 4.0),
                     2.5,
-                    color,
+                    bot_col,
                 );
                 fill_rrect(
                     rt,
                     rect(cx - 12.5, cy - 7.0, cx + 11.5, cy + 4.0),
                     2.5,
-                    color,
+                    bot_col,
                 );
-                fill_rrect(
+                fill_vgradient_rrect(
                     rt,
                     rect(cx - 10.0, cy - 2.0, cx + 13.0, cy + 10.5),
-                    3.0,
-                    color,
+                    3.2,
+                    top_col,
+                    bot_col,
                 );
-                draw_line(rt, cx - 8.5, cy - 2.0, cx + 10.0, cy - 2.0, white, 1.5);
+                self.draw_styled_line(rt, cx - 8.2, cy - 2.0, cx + 10.2, cy - 2.0, white, 1.5);
             }
-            // 4: 编码 (crisp blue globe with white meridians)
+            // 4: 编码 (gradient blue globe with white meridians)
             4 => {
-                fill_circle(rt, cx, cy, 11.5, color);
-                stroke_ellipse(rt, cx, cy, 5.2, 10.2, white, 1.4);
-                draw_line(rt, cx - 10.5, cy - 3.2, cx + 10.5, cy - 3.2, white, 1.4);
-                draw_line(rt, cx - 10.5, cy + 3.2, cx + 10.5, cy + 3.2, white, 1.4);
+                fill_vgradient_circle(rt, cx, cy, 11.5, top_col, bot_col);
+                stroke_ellipse(rt, cx, cy, 5.2, 10.2, white, 1.35);
+                self.draw_styled_line(rt, cx - 10.0, cy - 3.2, cx + 10.0, cy - 3.2, white, 1.35);
+                self.draw_styled_line(rt, cx - 10.0, cy + 3.2, cx + 10.0, cy + 3.2, white, 1.35);
             }
-            // 5: 工具设置 (solid hexagon gear with crisp white ring)
+            // 5: 工具设置 (8-tooth precision rounded gear + crisp white center ring)
             _ => {
-                self.fill_hexagon(rt, cx, cy, 12.0, color);
-                fill_circle(rt, cx, cy, 4.2, white);
+                self.fill_gear_gradient(rt, cx, cy, 11.8, 9.0, 8, top_col, bot_col);
+                fill_circle(rt, cx, cy, 4.1, white);
             }
         }
     }
 
-    fn fill_hexagon(
+    #[allow(clippy::too_many_arguments)]
+    fn fill_gear_gradient(
         &self,
         rt: &ID2D1HwndRenderTarget,
         cx: f32,
         cy: f32,
-        r: f32,
-        color: D2D1_COLOR_F,
+        r_outer: f32,
+        r_inner: f32,
+        teeth: usize,
+        top_col: D2D1_COLOR_F,
+        bot_col: D2D1_COLOR_F,
     ) {
         unsafe {
             let Ok(geo): Result<ID2D1PathGeometry, _> = self.d2d.CreatePathGeometry() else {
-                fill_circle(rt, cx, cy, r, color);
+                fill_vgradient_circle(rt, cx, cy, r_outer, top_col, bot_col);
                 return;
             };
             let Ok(sink) = geo.Open() else {
                 return;
             };
-            let pts: Vec<Vector2> = (0..6)
-                .map(|i| {
-                    let angle =
-                        std::f32::consts::FRAC_PI_3 * i as f32 - std::f32::consts::FRAC_PI_2;
-                    Vector2 {
-                        X: cx + r * angle.cos(),
-                        Y: cy + r * angle.sin(),
-                    }
-                })
-                .collect();
+            let step = std::f32::consts::TAU / teeth as f32;
+            let mut pts = Vec::with_capacity(teeth * 4);
+            for i in 0..teeth {
+                let base = step * i as f32 - std::f32::consts::FRAC_PI_2;
+                let offsets = [
+                    (base + step * 0.08, r_inner),
+                    (base + step * 0.22, r_outer),
+                    (base + step * 0.48, r_outer),
+                    (base + step * 0.62, r_inner),
+                ];
+                for (a, r) in offsets {
+                    pts.push(Vector2 {
+                        X: cx + r * a.cos(),
+                        Y: cy + r * a.sin(),
+                    });
+                }
+            }
             sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
             for &pt in &pts[1..] {
                 sink.AddLine(pt);
             }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = sink.Close();
-            if let Ok(br) = rt.CreateSolidColorBrush(&color, None) {
-                rt.FillGeometry(&geo, &br, None);
+
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: top_col,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bot_col,
+                },
+            ];
+            if let Ok(coll) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: cx,
+                        Y: cy - r_outer,
+                    },
+                    endPoint: Vector2 {
+                        X: cx,
+                        Y: cy + r_outer,
+                    },
+                };
+                if let Ok(br) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    rt.FillGeometry(&geo, &br, None);
+                }
             }
         }
     }
@@ -3001,24 +3217,122 @@ impl D2dRenderer {
         let cx = (r.left + r.right) * 0.5;
         let cy = (r.top + r.bottom) * 0.5;
         if dark {
-            // Sun
-            stroke_ellipse(rt, cx, cy, 3.2, 3.2, color, 1.3);
+            // Delicate sun with rounded rays
+            stroke_ellipse(rt, cx, cy, 3.1, 3.1, color, 1.3);
             for i in 0..8 {
                 let a = std::f32::consts::FRAC_PI_4 * i as f32;
-                draw_line(
+                self.draw_styled_line(
                     rt,
-                    cx + 5.0 * a.cos(),
-                    cy + 5.0 * a.sin(),
-                    cx + 6.8 * a.cos(),
-                    cy + 6.8 * a.sin(),
+                    cx + 4.9 * a.cos(),
+                    cy + 4.9 * a.sin(),
+                    cx + 6.6 * a.cos(),
+                    cy + 6.6 * a.sin(),
                     color,
                     1.2,
                 );
             }
         } else {
-            // Crescent moon
-            stroke_ellipse(rt, cx, cy, 5.2, 5.2, color, 1.3);
-            fill_circle(rt, cx + 2.6, cy - 2.0, 3.2, color);
+            // Sleek crescent moon computed from exact circle-circle intersection
+            let r1 = 5.4f32;
+            let r2 = 4.6f32;
+            let dx = 2.6f32;
+            let dy = -2.1f32;
+            let c2x = cx + dx;
+            let c2y = cy + dy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+            let h = (r1 * r1 - a * a).max(0.0).sqrt();
+            let px = cx + a * dx / d;
+            let py = cy + a * dy / d;
+            let ix1 = px + h * (-dy) / d;
+            let iy1 = py + h * dx / d;
+            let ix2 = px - h * (-dy) / d;
+            let iy2 = py - h * dx / d;
+
+            let a1_start = (iy1 - cy).atan2(ix1 - cx);
+            let mut a1_end = (iy2 - cy).atan2(ix2 - cx);
+            if a1_end <= a1_start {
+                a1_end += std::f32::consts::TAU;
+            }
+            // Take the larger outer arc (> PI)
+            let (out_start, out_end) = if a1_end - a1_start > std::f32::consts::PI {
+                (a1_start, a1_end)
+            } else {
+                (a1_end, a1_start + std::f32::consts::TAU)
+            };
+
+            let b_start = (iy2 - c2y).atan2(ix2 - c2x);
+            let b_end = (iy1 - c2y).atan2(ix1 - c2x);
+            let (in_start, in_end) = if out_start == a1_start {
+                let mut diff = b_end - b_start;
+                while diff > std::f32::consts::PI {
+                    diff -= std::f32::consts::TAU;
+                }
+                while diff < -std::f32::consts::PI {
+                    diff += std::f32::consts::TAU;
+                }
+                (b_start, b_start + diff)
+            } else {
+                let mut diff = b_start - b_end;
+                while diff > std::f32::consts::PI {
+                    diff -= std::f32::consts::TAU;
+                }
+                while diff < -std::f32::consts::PI {
+                    diff += std::f32::consts::TAU;
+                }
+                (b_end, b_end + diff)
+            };
+
+            unsafe {
+                if let Ok(geo) = self.d2d.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    let steps = 20;
+                    let p0 = Vector2 {
+                        X: cx + r1 * out_start.cos(),
+                        Y: cy + r1 * out_start.sin(),
+                    };
+                    sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_FILLED);
+                    for i in 1..=steps {
+                        let t = i as f32 / steps as f32;
+                        let ang = out_start + (out_end - out_start) * t;
+                        sink.AddLine(Vector2 {
+                            X: cx + r1 * ang.cos(),
+                            Y: cy + r1 * ang.sin(),
+                        });
+                    }
+                    for i in 1..steps {
+                        let t = i as f32 / steps as f32;
+                        let ang = in_start + (in_end - in_start) * t;
+                        sink.AddLine(Vector2 {
+                            X: c2x + r2 * ang.cos(),
+                            Y: c2y + r2 * ang.sin(),
+                        });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    if let Ok(br) = rt.CreateSolidColorBrush(&color, None) {
+                        rt.FillGeometry(&geo, &br, None);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_chevron(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        cx: f32,
+        cy: f32,
+        up: bool,
+        color: D2D1_COLOR_F,
+    ) {
+        if up {
+            self.draw_styled_line(rt, cx - 3.2, cy + 1.5, cx, cy - 1.7, color, 1.35);
+            self.draw_styled_line(rt, cx, cy - 1.7, cx + 3.2, cy + 1.5, color, 1.35);
+        } else {
+            self.draw_styled_line(rt, cx - 3.2, cy - 1.5, cx, cy + 1.7, color, 1.35);
+            self.draw_styled_line(rt, cx, cy + 1.7, cx + 3.2, cy - 1.5, color, 1.35);
         }
     }
 
@@ -3116,7 +3430,18 @@ fn center_rect(w: f32, h: f32, cw: f32, ch: f32) -> D2D_RECT_F {
 }
 
 fn draw_modal_card(rt: &ID2D1HwndRenderTarget, card: D2D_RECT_F, pal: &Palette) {
-    // Soft subtle drop shadow layers
+    // Multi-layer soft floating elevation shadow
+    fill_rrect(
+        rt,
+        rect(
+            card.left - 5.0,
+            card.top + 5.0,
+            card.right + 5.0,
+            card.bottom + 12.0,
+        ),
+        16.0,
+        rgba(0x000000, 0.06),
+    );
     fill_rrect(
         rt,
         rect(
@@ -3126,7 +3451,7 @@ fn draw_modal_card(rt: &ID2D1HwndRenderTarget, card: D2D_RECT_F, pal: &Palette) 
             card.bottom + 7.0,
         ),
         14.0,
-        rgba(0x000000, 0.14),
+        rgba(0x000000, 0.10),
     );
     fill_rrect(rt, card, 12.0, pal.card_bg);
     stroke_rrect(rt, card, 12.0, pal.card_border, 1.0);
@@ -3302,6 +3627,90 @@ fn fill_vgradient(
             };
             if let Ok(br) = rt.CreateLinearGradientBrush(&props, None, &coll) {
                 rt.FillRectangle(&r, &br);
+            }
+        }
+    }
+}
+
+fn fill_vgradient_rrect(
+    rt: &ID2D1HwndRenderTarget,
+    r: D2D_RECT_F,
+    radius: f32,
+    top_col: D2D1_COLOR_F,
+    bot_col: D2D1_COLOR_F,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: r,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: top_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: bot_col,
+        },
+    ];
+    unsafe {
+        if let Ok(coll) =
+            rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: 0.0, Y: r.top },
+                endPoint: Vector2 {
+                    X: 0.0,
+                    Y: r.bottom,
+                },
+            };
+            if let Ok(br) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                rt.FillRoundedRectangle(&rr, &br);
+            }
+        }
+    }
+}
+
+fn fill_vgradient_circle(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    top_col: D2D1_COLOR_F,
+    bot_col: D2D1_COLOR_F,
+) {
+    let el = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: top_col,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: bot_col,
+        },
+    ];
+    unsafe {
+        if let Ok(coll) =
+            rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: cx,
+                    Y: cy - radius,
+                },
+                endPoint: Vector2 {
+                    X: cx,
+                    Y: cy + radius,
+                },
+            };
+            if let Ok(br) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                rt.FillEllipse(&el, &br);
             }
         }
     }

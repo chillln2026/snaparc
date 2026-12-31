@@ -24,8 +24,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, HBRUSH, HFONT, InvalidateRect, ScreenToClient,
-    SetBkColor, SetTextColor, ValidateRect,
+    CreateFontW, CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH, HFONT, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient, SetBkColor,
+    SetTextColor, ValidateRect,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -50,10 +51,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_DBLCLKS, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, ES_PASSWORD,
-    GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU,
-    HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
+    ES_AUTOHSCROLL, ES_PASSWORD, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
     IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostMessageW,
     PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
@@ -141,6 +143,8 @@ struct MainWindowCtx {
     edit_cue_archive: bool,
     suppress_search_change: bool,
     last_title: String,
+    last_zoomed: bool,
+    search_focused: bool,
     last_search_rect: Option<RECT>,
     last_pw_rect: Option<RECT>,
 }
@@ -189,7 +193,7 @@ impl MainWindowCtx {
     }
 
     fn update_edit_font(&mut self) {
-        let h_px = -((12.5 * self.scale()).round() as i32);
+        let h_px = -((12.0 * self.scale()).round() as i32);
         unsafe {
             let new_font = CreateFontW(
                 h_px,
@@ -404,8 +408,14 @@ impl MainWindowCtx {
         self.sync_theme_resources();
         self.sync_search_cue();
         let is_max = unsafe { IsZoomed(self.hwnd).as_bool() };
-        self.renderer
-            .paint(self.hwnd, &self.state, self.hover, is_max, &mut self.layout);
+        self.renderer.paint(
+            self.hwnd,
+            &self.state,
+            self.hover,
+            is_max,
+            self.search_focused,
+            &mut self.layout,
+        );
         self.sync_child_edits();
     }
 
@@ -2004,27 +2014,24 @@ unsafe extern "system" fn main_wnd_proc(
 
     match msg {
         WM_NCCALCSIZE => unsafe {
+            // Remove all standard non-client borders so Direct2D owns the full window rect
+            // (enabling silky 8-bit anti-aliased rounded corners via DWM alpha composition).
+            // When maximized, clamp the client rect to the monitor work area so edges never
+            // overflow past the screen or behind the taskbar.
             if wparam.0 != 0 {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-                let saved_top = params.rgrc[0].top;
-                let saved_left = params.rgrc[0].left;
-                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-                params.rgrc[0].top = saved_top;
                 if IsZoomed(hwnd).as_bool() {
-                    params.rgrc[0].top += params.rgrc[0].left - saved_left;
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
                 }
-                return res;
-            } else {
-                let r = &mut *(lparam.0 as *mut RECT);
-                let saved_top = r.top;
-                let saved_left = r.left;
-                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
-                r.top = saved_top;
-                if IsZoomed(hwnd).as_bool() {
-                    r.top += r.left - saved_left;
-                }
-                return res;
             }
+            return LRESULT(0);
         },
         WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return LRESULT(0),
         WM_NCACTIVATE => {
@@ -2088,15 +2095,37 @@ unsafe extern "system" fn main_wnd_proc(
                 let y = pt.y as f32 / scale;
 
                 let is_max = unsafe { IsZoomed(hwnd).as_bool() };
-                if !is_max && (0.0..4.5).contains(&y) {
-                    if x < 10.0 {
-                        return LRESULT(HTTOPLEFT as isize);
+                if !is_max {
+                    let w = ctx.layout.width;
+                    let h = ctx.layout.height;
+                    let grip = 5.5;
+                    let corner = 11.0;
+
+                    if y >= h - grip {
+                        if x < corner {
+                            return LRESULT(HTBOTTOMLEFT as isize);
+                        }
+                        if x >= w - corner {
+                            return LRESULT(HTBOTTOMRIGHT as isize);
+                        }
+                        return LRESULT(HTBOTTOM as isize);
                     }
-                    if x >= ctx.layout.width - 10.0 && y < 3.5 {
-                        return LRESULT(HTTOPRIGHT as isize);
+                    if (0.0..4.5).contains(&y) {
+                        if x < corner {
+                            return LRESULT(HTTOPLEFT as isize);
+                        }
+                        if x >= w - corner && y < 3.5 {
+                            return LRESULT(HTTOPRIGHT as isize);
+                        }
+                        if x < w - 110.0 || y < 3.0 {
+                            return LRESULT(HTTOP as isize);
+                        }
                     }
-                    if x < ctx.layout.width - 110.0 || y < 3.0 {
-                        return LRESULT(HTTOP as isize);
+                    if x < grip {
+                        return LRESULT(HTLEFT as isize);
+                    }
+                    if x >= w - grip && y >= 30.0 {
+                        return LRESULT(HTRIGHT as isize);
                     }
                 }
 
@@ -2115,6 +2144,11 @@ unsafe extern "system" fn main_wnd_proc(
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 if w > 0 && h > 0 {
+                    let is_max = unsafe { IsZoomed(hwnd).as_bool() };
+                    if ctx.last_zoomed != is_max {
+                        ctx.last_zoomed = is_max;
+                        theme_dwm::apply_window_rounded_corners(hwnd.0 as isize, 8);
+                    }
                     ctx.renderer.resize(w, h);
                     ctx.invalidate();
                 }
@@ -2139,6 +2173,7 @@ unsafe extern "system" fn main_wnd_proc(
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                theme_dwm::apply_window_rounded_corners(hwnd.0 as isize, 8);
                 ctx.last_search_rect = None;
                 ctx.last_pw_rect = None;
                 ctx.invalidate();
@@ -2309,18 +2344,23 @@ unsafe extern "system" fn main_wnd_proc(
                 let ctx = unsafe { &mut *ptr };
                 let ctrl_id = (wparam.0 & 0xFFFF) as isize;
                 let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                if ctrl_id == ID_SEARCH_EDIT
-                    && notify_code == EN_CHANGE
-                    && !ctx.suppress_search_change
-                {
-                    ctx.state.search_query = MainWindowCtx::read_edit_text(ctx.search_edit);
-                    ctx.state.list_scroll_y = 0.0;
-                    if ctx.state.archive.is_some() {
-                        ctx.state.rebuild_visible_nodes();
-                    } else if ctx.state.local_dir.is_some() {
-                        ctx.state.rebuild_local_entries();
+                if ctrl_id == ID_SEARCH_EDIT {
+                    if notify_code == EN_SETFOCUS {
+                        ctx.search_focused = true;
+                        ctx.invalidate();
+                    } else if notify_code == EN_KILLFOCUS {
+                        ctx.search_focused = false;
+                        ctx.invalidate();
+                    } else if notify_code == EN_CHANGE && !ctx.suppress_search_change {
+                        ctx.state.search_query = MainWindowCtx::read_edit_text(ctx.search_edit);
+                        ctx.state.list_scroll_y = 0.0;
+                        if ctx.state.archive.is_some() {
+                            ctx.state.rebuild_visible_nodes();
+                        } else if ctx.state.local_dir.is_some() {
+                            ctx.state.rebuild_local_entries();
+                        }
+                        ctx.invalidate();
                     }
-                    ctx.invalidate();
                 }
             }
             return LRESULT(0);
@@ -2581,6 +2621,8 @@ pub fn run_main_window(initial_archive: Option<PathBuf>, config: AppConfig) {
             edit_cue_archive: true,
             suppress_search_change: false,
             last_title: "SnapArc".to_string(),
+            last_zoomed: false,
+            search_focused: false,
             last_search_rect: None,
             last_pw_rect: None,
         });
