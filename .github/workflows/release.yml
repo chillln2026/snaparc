@@ -163,7 +163,7 @@ jobs:
 
           ### 交付产物
           - **Windows 安装包（推荐）**：`SnapArc-$tag-win64-setup.exe` ($setupSize MB)
-            - 支持免管理员权限安装、一键勾选注册 **Win10 一级置顶「一键解压」右键菜单**与常见格式关联，卸载自动彻底清理注册表。
+            - 默认智能优选非系统盘 `Program Files\SnapArc`（无其他固定硬盘时自动兜底 `C:\Program Files\SnapArc`），更新时自动识别上次安装位置、先清理旧程序再安装且完整保留用户配置；支持一键勾选注册 **Win10 一级置顶「一键解压」右键菜单**与常见格式关联，卸载自动彻底清理注册表。
           - **单文件便携版**：`SnapArc-$tag-win64-portable.exe` ($portSize MB)
             - 零外部依赖（无需 `7z.dll` / WebView2），开箱即用。
           - **纯开源便携版（无 RAR 模块）**：`SnapArc-$tag-win64-portable-foss.exe`（仅含 MIT / Apache-2.0 依赖）。
