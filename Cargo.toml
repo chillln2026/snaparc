@@ -18,7 +18,7 @@ edition = "2024"
 rust-version = "1.97"
 authors = ["chillln2026 <315382734+chillln2026@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Guccen/snaparc"
+repository = "https://github.com/chillln2026/snaparc"
 description = "SnapArc — 高颜值、低内存、高性能的 Windows 10 单文件轻量解压缩软件"
 
 [workspace.dependencies]

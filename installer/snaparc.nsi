@@ -22,7 +22,7 @@ SetCompressorDictSize 32
 
 !define APP_NAME "SnapArc"
 !define APP_PUBLISHER "chillln2026"
-!define APP_URL "https://github.com/Guccen/snaparc"
+!define APP_URL "https://github.com/chillln2026/snaparc"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnapArc"
 
 !include "MUI2.nsh"
