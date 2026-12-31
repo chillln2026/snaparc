@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Modern minimalist Windows 10 desktop UI for SnapArc built with GPUI and GPUI Kit"
+description = "Ultra-lightweight native Win32 + Direct2D/DirectWrite desktop UI for SnapArc"
 
 [features]
 default = ["rar"]
@@ -12,9 +12,13 @@ rar = ["snaparc-engine/rar"]
 
 [dependencies]
 crossbeam-channel.workspace = true
-gpui-kit.workspace = true
 parking_lot.workspace = true
 snaparc-core.workspace = true
 snaparc-engine.workspace = true
 snaparc-win.workspace = true
 time.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

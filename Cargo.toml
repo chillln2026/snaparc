@@ -73,14 +73,7 @@ thiserror = "2.0"
 tempfile = "3.15"
 time = "0.3"
 
-# GUI (GPUI + GPUI Kit, unified with windows 0.62)
-gpui-kit = { version = "1.2.0", default-features = false, features = [
-    "gpui-pre",
-    "component",
-    "assets",
-] }
-
-# Windows 10 native APIs (unified at 0.62 with gpui_platform_windows)
+# Windows 10/11 native APIs (Direct2D / DirectWrite / WIC / Shell / DWM — zero external GUI runtime)
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -89,6 +82,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -110,6 +104,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62"
+windows-numerics = "0.3"
 
 [profile.release]
 opt-level = 3
