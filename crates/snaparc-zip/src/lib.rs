@@ -1,7 +1,6 @@
 mod positioned;
 
 use crate::positioned::PositionedFile;
-use parking_lot::Mutex;
 use rayon::prelude::*;
 use snaparc_core::{
     ArchiveBackend, ArchiveFormat, BatchNameDecoder, CancelToken, CompressRequest,
@@ -282,24 +281,56 @@ impl ArchiveBackend for ZipBackend {
             current_item: String::new(),
         });
 
-        // Step 2: Bucket jobs by parent directory for Win10 NTFS directory index locality
-        let mut buckets_map: HashMap<PathBuf, Vec<PlannedZipEntry>> = HashMap::new();
+        // Step 2: Hybrid LPT parallel scheduling:
+        // - Large files (> 256 KB) become independent tasks so single-folder archives (e.g. app
+        //   bundles with many large DLLs in one folder) saturate all CPU cores.
+        // - Small files (<= 256 KB) stay clustered by parent directory in compact micro-batches
+        //   (<= 64 files / <= 4 MB) to preserve Win10 NTFS directory-index locality while still
+        //   parallelizing folders containing thousands of tiny files.
+        const LARGE_FILE_SPLIT_THRESHOLD: u64 = 256 * 1024;
+        const SMALL_BATCH_MAX_FILES: usize = 64;
+        const SMALL_BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+        let mut work_batches: Vec<Vec<PlannedZipEntry>> = Vec::new();
+        let mut small_by_dir: HashMap<PathBuf, Vec<PlannedZipEntry>> = HashMap::new();
         for job in file_jobs {
-            buckets_map
-                .entry(job.parent_key.clone())
-                .or_default()
-                .push(job);
+            if job.unpacked_size > LARGE_FILE_SPLIT_THRESHOLD {
+                work_batches.push(vec![job]);
+            } else {
+                small_by_dir
+                    .entry(job.parent_key.clone())
+                    .or_default()
+                    .push(job);
+            }
         }
-        let mut buckets: Vec<Vec<PlannedZipEntry>> = buckets_map.into_values().collect();
-        // Process heaviest buckets first for optimal Rayon load balance
-        buckets.sort_unstable_by_key(|b| {
+        for mut dir_jobs in small_by_dir.into_values() {
+            let mut batch: Vec<PlannedZipEntry> = Vec::new();
+            let mut batch_bytes = 0u64;
+            for job in dir_jobs.drain(..) {
+                let overflow = !batch.is_empty()
+                    && (batch.len() >= SMALL_BATCH_MAX_FILES
+                        || batch_bytes.saturating_add(job.unpacked_size) > SMALL_BATCH_MAX_BYTES);
+                if overflow {
+                    work_batches.push(std::mem::take(&mut batch));
+                    batch_bytes = 0;
+                }
+                batch_bytes = batch_bytes.saturating_add(job.unpacked_size);
+                batch.push(job);
+            }
+            if !batch.is_empty() {
+                work_batches.push(batch);
+            }
+        }
+        // Longest Processing Time (LPT) order: schedule largest entries first for balanced tail.
+        work_batches.sort_unstable_by_key(|b| {
             std::cmp::Reverse(b.iter().map(|j| j.unpacked_size).sum::<u64>())
         });
 
         let conflict_state = ConflictState::new();
         let bytes_done = AtomicU64::new(0);
         let files_done = AtomicU64::new(0);
-        let last_emit = Mutex::new(Instant::now());
+        let started = Instant::now();
+        let last_emit_ms = AtomicU64::new(0);
 
         let threads = if request.io_threads > 0 {
             request.io_threads
@@ -319,7 +350,7 @@ impl ArchiveBackend for ZipBackend {
         let policy = request.conflict_policy;
 
         pool.install(|| -> SnapResult<()> {
-            buckets.into_par_iter().try_for_each_init(
+            work_batches.into_par_iter().try_for_each_init(
                 || archive.clone(),
                 |worker_archive, bucket| -> SnapResult<()> {
                     for job in bucket {
@@ -351,10 +382,18 @@ impl ArchiveBackend for ZipBackend {
                             cancel,
                             |chunk| {
                                 let done_b = bytes_done.fetch_add(chunk, Ordering::Relaxed) + chunk;
-                                let mut guard = last_emit.lock();
-                                if guard.elapsed().as_millis() >= 33 {
-                                    *guard = Instant::now();
-                                    drop(guard);
+                                let elapsed = started.elapsed().as_millis() as u64;
+                                let prev = last_emit_ms.load(Ordering::Relaxed);
+                                if elapsed.saturating_sub(prev) >= 33
+                                    && last_emit_ms
+                                        .compare_exchange(
+                                            prev,
+                                            elapsed,
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                        )
+                                        .is_ok()
+                                {
                                     callbacks.on_progress(ProgressEvent {
                                         phase: TaskPhase::Extracting,
                                         bytes_done: done_b,
@@ -368,10 +407,19 @@ impl ArchiveBackend for ZipBackend {
                         )?;
 
                         let done_f = files_done.fetch_add(1, Ordering::Relaxed) + 1;
-                        let mut guard = last_emit.lock();
-                        if guard.elapsed().as_millis() >= 33 || done_f == total_files {
-                            *guard = Instant::now();
-                            drop(guard);
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        let prev = last_emit_ms.load(Ordering::Relaxed);
+                        if done_f == total_files
+                            || (elapsed.saturating_sub(prev) >= 33
+                                && last_emit_ms
+                                    .compare_exchange(
+                                        prev,
+                                        elapsed,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok())
+                        {
                             callbacks.on_progress(ProgressEvent {
                                 phase: TaskPhase::Extracting,
                                 bytes_done: bytes_done.load(Ordering::Relaxed),
