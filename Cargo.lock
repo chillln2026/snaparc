@@ -1013,6 +1013,7 @@ dependencies = [
  "snaparc-core",
  "windows",
  "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

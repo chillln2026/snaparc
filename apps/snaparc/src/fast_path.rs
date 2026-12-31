@@ -49,6 +49,8 @@ pub fn run_quick_extract(
             delay_ms: config.quick_extract.hud_delay_ms,
             theme: config.appearance.theme,
             material: config.appearance.material,
+            topmost: true,
+            start_minimized: false,
         },
         cancel.clone(),
     );
@@ -152,6 +154,8 @@ pub fn run_quick_compress(format: ArchiveFormat, inputs: Vec<PathBuf>, config: &
             delay_ms: config.quick_extract.hud_delay_ms,
             theme: config.appearance.theme,
             material: config.appearance.material,
+            topmost: true,
+            start_minimized: false,
         },
         cancel.clone(),
     );
