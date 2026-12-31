@@ -1,7 +1,7 @@
 use crate::state::{
-    ActiveModal, ActiveTask, BgMessage, CompressModalState, SidebarDirRow, UiProgressBridge,
-    build_sidebar_rows, encoding_label, format_unix_timestamp, next_encoding_override,
-    next_sort_field_state,
+    ActiveModal, ActiveTask, BgMessage, CompressModalState, FileDialogResult, SidebarDirRow,
+    UiProgressBridge, build_sidebar_rows, encoding_label, format_unix_timestamp,
+    next_encoding_override, next_sort_field_state,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui_kit::component::{
@@ -47,6 +47,7 @@ pub struct SnapArcView {
     pub(crate) compress_state: CompressModalState,
     pub(crate) active_task: Option<ActiveTask>,
     pub(crate) toast: Option<(String, bool)>,
+    pub(crate) file_dialog_open: bool,
     pub(crate) context_menu_registered: bool,
     pub(crate) file_assoc_registered: bool,
     pub(crate) bg_tx: Sender<BgMessage>,
@@ -125,6 +126,7 @@ impl SnapArcView {
             compress_state: CompressModalState::default(),
             active_task: None,
             toast: None,
+            file_dialog_open: false,
             context_menu_registered: shell_menu::is_context_menu_registered(),
             file_assoc_registered: shell_menu::is_associated(),
             bg_tx,
@@ -257,6 +259,36 @@ impl SnapArcView {
                         let _ = std::fs::remove_dir_all(temp_root);
                     });
                 }
+                BgMessage::DialogClosed(res) => {
+                    self.file_dialog_open = false;
+                    match res {
+                        FileDialogResult::OpenArchive(Some(path)) => {
+                            self.open_archive_path(path, None, cx);
+                        }
+                        FileDialogResult::ExtractTo {
+                            dest: Some(dest),
+                            selected_only,
+                        } => {
+                            self.start_extract_to_dest(dest, selected_only, cx);
+                        }
+                        FileDialogResult::SaveCompress(Some(output_path)) => {
+                            self.start_compress_to_path(output_path, cx);
+                        }
+                        FileDialogResult::AddCompressFiles(picked) => {
+                            for p in picked {
+                                if !self.compress_state.inputs.contains(&p) {
+                                    self.compress_state.inputs.push(p);
+                                }
+                            }
+                        }
+                        FileDialogResult::AddCompressFolder(Some(dir))
+                            if !self.compress_state.inputs.contains(&dir) =>
+                        {
+                            self.compress_state.inputs.push(dir);
+                        }
+                        _ => {}
+                    }
+                }
                 BgMessage::Error(err) => {
                     self.active_task = None;
                     self.toast = Some((err, true));
@@ -365,11 +397,76 @@ impl SnapArcView {
         );
     }
 
-    pub(crate) fn start_extract_to_picker(&mut self, selected_only: bool, cx: &mut Context<Self>) {
-        let Some(ref arc) = self.archive else {
+    /// Open native Windows archive picker on a dedicated STA thread so its modal
+    /// message loop never re-enters GPUI while `AppCell` is mutably borrowed.
+    pub(crate) fn prompt_open_archive(&mut self) {
+        if self.file_dialog_open {
             return;
-        };
-        let Some(dest) = fs_shell::pick_folder_dialog("选择解压目标文件夹") else {
+        }
+        self.file_dialog_open = true;
+        let owner = fs_shell::current_active_hwnd();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let picked = fs_shell::pick_archive_file_dialog_with_owner("打开压缩包", owner);
+            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::OpenArchive(
+                picked,
+            )));
+        });
+    }
+
+    pub(crate) fn prompt_add_compress_files(&mut self) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let owner = fs_shell::current_active_hwnd();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let picked = fs_shell::pick_files_for_compress_with_owner("选择要压缩的文件", owner);
+            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::AddCompressFiles(
+                picked,
+            )));
+        });
+    }
+
+    pub(crate) fn prompt_add_compress_folder(&mut self) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let owner = fs_shell::current_active_hwnd();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let picked = fs_shell::pick_folder_dialog_with_owner("选择要压缩的文件夹", owner);
+            let _ = tx.send(BgMessage::DialogClosed(
+                FileDialogResult::AddCompressFolder(picked),
+            ));
+        });
+    }
+
+    pub(crate) fn start_extract_to_picker(&mut self, selected_only: bool) {
+        if self.archive.is_none() || self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let owner = fs_shell::current_active_hwnd();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let dest = fs_shell::pick_folder_dialog_with_owner("选择解压目标文件夹", owner);
+            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::ExtractTo {
+                dest,
+                selected_only,
+            }));
+        });
+    }
+
+    fn start_extract_to_dest(
+        &mut self,
+        dest: PathBuf,
+        selected_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref arc) = self.archive else {
             return;
         };
         let path = arc.path.clone();
@@ -596,15 +693,30 @@ impl SnapArcView {
             cx.notify();
             return;
         }
+        if self.file_dialog_open {
+            return;
+        }
         let stem = self.compress_state.inputs[0]
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("archive");
         let default_name = format!("{stem}.{}", self.compress_state.format.default_extension());
-        let Some(output_path) = fs_shell::pick_save_archive_dialog("保存压缩包", &default_name)
-        else {
+        self.file_dialog_open = true;
+        let owner = fs_shell::current_active_hwnd();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let output_path =
+                fs_shell::pick_save_archive_dialog_with_owner("保存压缩包", &default_name, owner);
+            let _ = tx.send(BgMessage::DialogClosed(FileDialogResult::SaveCompress(
+                output_path,
+            )));
+        });
+    }
+
+    fn start_compress_to_path(&mut self, output_path: PathBuf, cx: &mut Context<Self>) {
+        if self.compress_state.inputs.is_empty() {
             return;
-        };
+        }
 
         let password = if self.compress_state.use_password {
             let v = self.compress_pw_input.read(cx).value().to_string();
@@ -940,11 +1052,8 @@ impl SnapArcView {
                             .small()
                             .icon(IconName::FolderOpen)
                             .label("打开")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = fs_shell::pick_archive_file_dialog("打开压缩包")
-                                {
-                                    this.open_archive_path(p, None, cx);
-                                }
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.prompt_open_archive();
                             })),
                     )
                     .when(has_archive, |el| {
@@ -968,8 +1077,8 @@ impl SnapArcView {
                                 } else {
                                     "解压到..."
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_extract_to_picker(has_selection, cx);
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.start_extract_to_picker(has_selection);
                                 })),
                         )
                         .child(
@@ -1080,12 +1189,8 @@ impl SnapArcView {
                                     .primary()
                                     .icon(IconName::FolderOpen)
                                     .label("打开压缩包")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(p) =
-                                            fs_shell::pick_archive_file_dialog("打开压缩包")
-                                        {
-                                            this.open_archive_path(p, None, cx);
-                                        }
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.prompt_open_archive();
                                     })),
                             )
                             .child(

@@ -14,7 +14,6 @@ use snaparc_core::{
     ArchiveFormat, CompressionLevel, ConflictPolicy, DoubleClickAction, SmartExtractMode,
     SurfaceMaterial, ThemeMode, format_bytes,
 };
-use snaparc_win::fs_shell;
 
 impl SnapArcView {
     pub(crate) fn render_progress_overlay(
@@ -268,16 +267,8 @@ impl SnapArcView {
                                             .small()
                                             .icon(IconName::File)
                                             .label("添加文件")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let picked = fs_shell::pick_files_for_compress(
-                                                    "选择要压缩的文件",
-                                                );
-                                                for p in picked {
-                                                    if !this.compress_state.inputs.contains(&p) {
-                                                        this.compress_state.inputs.push(p);
-                                                    }
-                                                }
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.prompt_add_compress_files();
                                             })),
                                     )
                                     .child(
@@ -286,14 +277,8 @@ impl SnapArcView {
                                             .small()
                                             .icon(IconName::Folder)
                                             .label("添加文件夹")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(dir) = fs_shell::pick_folder_dialog(
-                                                    "选择要压缩的文件夹",
-                                                ) && !this.compress_state.inputs.contains(&dir)
-                                                {
-                                                    this.compress_state.inputs.push(dir);
-                                                }
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.prompt_add_compress_folder();
                                             })),
                                     )
                                     .when(input_count > 0, |el| {

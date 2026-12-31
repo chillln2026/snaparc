@@ -28,6 +28,18 @@ pub enum ActiveModal {
     },
 }
 
+/// Result returned from a dedicated STA Win32 file/folder picker thread.
+pub enum FileDialogResult {
+    OpenArchive(Option<PathBuf>),
+    ExtractTo {
+        dest: Option<PathBuf>,
+        selected_only: bool,
+    },
+    SaveCompress(Option<PathBuf>),
+    AddCompressFiles(Vec<PathBuf>),
+    AddCompressFolder(Option<PathBuf>),
+}
+
 /// Background worker status updates streamed into GPUI.
 pub enum BgMessage {
     Opened(Box<OpenedArchive>),
@@ -46,6 +58,7 @@ pub enum BgMessage {
         temp_root: PathBuf,
         paths: Vec<PathBuf>,
     },
+    DialogClosed(FileDialogResult),
     Error(String),
 }
 

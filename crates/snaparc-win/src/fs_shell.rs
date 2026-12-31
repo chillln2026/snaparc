@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod imp {
     use snaparc_core::{SnapError, SnapResult};
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use windows::Win32::Foundation::HWND;
@@ -12,6 +12,7 @@ mod imp {
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
         CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM,
@@ -24,6 +25,22 @@ mod imp {
 
     fn to_wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Return the current thread's active Win32 `HWND` as raw `isize`, if any.
+    pub fn current_active_hwnd() -> Option<isize> {
+        let hwnd = unsafe { GetActiveWindow() };
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd.0 as isize)
+        }
+    }
+
+    fn owner_hwnd_opt(owner: Option<isize>) -> Option<HWND> {
+        owner
+            .filter(|&raw| raw != 0)
+            .map(|raw| HWND(raw as *mut c_void))
     }
 
     struct ComGuard(bool);
@@ -122,6 +139,15 @@ mod imp {
 
     /// Show native Windows 10 folder picker dialog.
     pub fn pick_folder_dialog(title: &str) -> Option<PathBuf> {
+        pick_folder_dialog_with_owner(title, None)
+    }
+
+    /// Show native Windows 10 folder picker dialog with an optional modal owner `HWND`.
+    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    pub fn pick_folder_dialog_with_owner(
+        title: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
         let _com = ComGuard::init();
         unsafe {
             let dialog: IFileOpenDialog =
@@ -132,7 +158,7 @@ mod imp {
                 .ok()?;
             let title_w = to_wide(OsStr::new(title));
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
-            dialog.Show(Some(HWND::default())).ok()?;
+            dialog.Show(owner_hwnd_opt(owner_hwnd)).ok()?;
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path_str = raw.to_string().ok()?;
@@ -143,6 +169,15 @@ mod imp {
 
     /// Show native Windows 10 open archive file dialog.
     pub fn pick_archive_file_dialog(title: &str) -> Option<PathBuf> {
+        pick_archive_file_dialog_with_owner(title, None)
+    }
+
+    /// Show native Windows 10 open archive file dialog with an optional modal owner `HWND`.
+    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    pub fn pick_archive_file_dialog_with_owner(
+        title: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
         let _com = ComGuard::init();
         unsafe {
             let dialog: IFileOpenDialog =
@@ -163,7 +198,7 @@ mod imp {
                 },
             ];
             let _ = dialog.SetFileTypes(&filters);
-            dialog.Show(Some(HWND::default())).ok()?;
+            dialog.Show(owner_hwnd_opt(owner_hwnd)).ok()?;
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path_str = raw.to_string().ok()?;
@@ -174,6 +209,16 @@ mod imp {
 
     /// Show native Windows 10 save archive dialog.
     pub fn pick_save_archive_dialog(title: &str, default_name: &str) -> Option<PathBuf> {
+        pick_save_archive_dialog_with_owner(title, default_name, None)
+    }
+
+    /// Show native Windows 10 save archive dialog with an optional modal owner `HWND`.
+    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    pub fn pick_save_archive_dialog_with_owner(
+        title: &str,
+        default_name: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
         let _com = ComGuard::init();
         unsafe {
             let dialog: IFileSaveDialog =
@@ -210,7 +255,7 @@ mod imp {
                 },
             ];
             let _ = dialog.SetFileTypes(&filters);
-            dialog.Show(Some(HWND::default())).ok()?;
+            dialog.Show(owner_hwnd_opt(owner_hwnd)).ok()?;
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
             let path_str = raw.to_string().ok()?;
@@ -221,6 +266,15 @@ mod imp {
 
     /// Show native Windows 10 multi-file picker for adding files to a new archive.
     pub fn pick_files_for_compress(title: &str) -> Vec<PathBuf> {
+        pick_files_for_compress_with_owner(title, None)
+    }
+
+    /// Show native Windows 10 multi-file picker with an optional modal owner `HWND`.
+    /// Must be called from a dedicated STA thread when invoked from a GPUI UI callback.
+    pub fn pick_files_for_compress_with_owner(
+        title: &str,
+        owner_hwnd: Option<isize>,
+    ) -> Vec<PathBuf> {
         let _com = ComGuard::init();
         unsafe {
             let Ok(dialog) =
@@ -236,7 +290,7 @@ mod imp {
             );
             let title_w = to_wide(OsStr::new(title));
             let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
-            if dialog.Show(Some(HWND::default())).is_err() {
+            if dialog.Show(owner_hwnd_opt(owner_hwnd)).is_err() {
                 return Vec::new();
             }
             let Ok(results) = dialog.GetResults() else {
@@ -264,6 +318,10 @@ mod imp {
     use snaparc_core::SnapResult;
     use std::path::{Path, PathBuf};
 
+    pub fn current_active_hwnd() -> Option<isize> {
+        None
+    }
+
     pub fn open_and_highlight_in_explorer(_target: &Path) -> SnapResult<()> {
         Ok(())
     }
@@ -276,7 +334,21 @@ mod imp {
         None
     }
 
+    pub fn pick_folder_dialog_with_owner(
+        _title: &str,
+        _owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
+        None
+    }
+
     pub fn pick_archive_file_dialog(_title: &str) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn pick_archive_file_dialog_with_owner(
+        _title: &str,
+        _owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
         None
     }
 
@@ -284,7 +356,22 @@ mod imp {
         None
     }
 
+    pub fn pick_save_archive_dialog_with_owner(
+        _title: &str,
+        _default_name: &str,
+        _owner_hwnd: Option<isize>,
+    ) -> Option<PathBuf> {
+        None
+    }
+
     pub fn pick_files_for_compress(_title: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn pick_files_for_compress_with_owner(
+        _title: &str,
+        _owner_hwnd: Option<isize>,
+    ) -> Vec<PathBuf> {
         Vec::new()
     }
 }
